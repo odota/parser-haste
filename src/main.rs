@@ -559,6 +559,71 @@ impl Drop for ActiveGuard {
     }
 }
 
+fn is_transient_io_error(err: &anyhow::Error) -> bool {
+    for cause in err.chain() {
+        if let Some(io_err) = cause.downcast_ref::<io::Error>() {
+            if matches!(
+                io_err.kind(),
+                io::ErrorKind::TimedOut
+                    | io::ErrorKind::WouldBlock
+                    | io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::ConnectionAborted
+                    | io::ErrorKind::ConnectionRefused
+                    | io::ErrorKind::BrokenPipe
+                    | io::ErrorKind::NotConnected
+                    | io::ErrorKind::AddrNotAvailable
+            ) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_corrupted_replay_error(err: &anyhow::Error) -> bool {
+    if is_transient_io_error(err) {
+        return false;
+    }
+    for cause in err.chain() {
+        if let Some(io_err) = cause.downcast_ref::<io::Error>() {
+            if matches!(
+                io_err.kind(),
+                io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
+            ) {
+                return true;
+            }
+        }
+    }
+    let msg = format!("{err:#}").to_ascii_lowercase();
+    msg.contains("corrupt")
+        || msg.contains("no epilogue")
+        || msg.contains("incomplete frame")
+        || msg.contains("malformed")
+        || msg.contains("invalid magic")
+        || msg.contains("invalid header")
+        || msg.contains("invalid data")
+        || msg.contains("crc")
+        || msg.contains("snappy")
+        || msg.contains("bzip2")
+        || msg.contains("zstd")
+        || msg.contains("decompress")
+        || msg.contains("unexpected eof")
+        || msg.contains("failed to fill whole buffer")
+        || msg.contains("overflow")
+}
+
+fn respond_parse_error(req: tiny_http::Request, label: &str, err: &anyhow::Error) {
+    if is_corrupted_replay_error(err) {
+        eprintln!("corrupted/truncated replay ({label}): {err:#}");
+        let _ = req.respond(Response::empty(StatusCode(204)));
+    } else {
+        eprintln!("haste parse error ({label}): {err:#}");
+        let _ = req.respond(
+            Response::from_string(format!("parse error: {err}")).with_status_code(StatusCode(500)),
+        );
+    }
+}
+
 fn parse_reader_safe<R: Read + Send + 'static>(
     reader: R,
     opts: ParseOptions,
@@ -596,17 +661,25 @@ fn handle_parse_request(mut req: tiny_http::Request, total: &AtomicI64) {
                 );
                 return;
             }
-            let parsed = match http_get_replay(&replay_url) {
-                Ok(reader) => parse_reader_safe(
-                    reader,
-                    ParseOptions {
-                        max_pings: 10000,
-                        collect_stats: false,
-                        blob: true,
-                    },
-                ),
-                Err(e) => Err(anyhow::anyhow!("fetch replay_url failed: {e}")),
+            let reader = match http_get_replay(&replay_url) {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("fetch replay_url failed ({replay_url}): {e:#}");
+                    let _ = req.respond(
+                        Response::from_string(format!("fetch replay_url failed: {e}"))
+                            .with_status_code(StatusCode(500)),
+                    );
+                    return;
+                }
             };
+            let parsed = parse_reader_safe(
+                reader,
+                ParseOptions {
+                    max_pings: 10000,
+                    collect_stats: false,
+                    blob: true,
+                },
+            );
 
             match parsed {
                 Ok((bytes, _)) => {
@@ -615,11 +688,7 @@ fn handle_parse_request(mut req: tiny_http::Request, total: &AtomicI64) {
                     let _ = req.respond(Response::from_data(bytes).with_header(header));
                 }
                 Err(e) => {
-                    eprintln!("haste blob parse error ({replay_url}): {e:#}");
-                    let _ = req.respond(
-                        Response::from_string(format!("parse error: {e}"))
-                            .with_status_code(StatusCode(500)),
-                    );
+                    respond_parse_error(req, &replay_url, &e);
                 }
             }
         }
@@ -648,11 +717,7 @@ fn handle_parse_request(mut req: tiny_http::Request, total: &AtomicI64) {
                     let _ = req.respond(Response::from_data(bytes).with_header(header));
                 }
                 Err(e) => {
-                    eprintln!("haste blob parse error: {e:#}");
-                    let _ = req.respond(
-                        Response::from_string(format!("parse error: {e}"))
-                            .with_status_code(StatusCode(500)),
-                    );
+                    respond_parse_error(req, "POST /blob", &e);
                 }
             }
         }
@@ -687,11 +752,7 @@ fn handle_parse_request(mut req: tiny_http::Request, total: &AtomicI64) {
                     let _ = req.respond(Response::from_data(bytes).with_header(header));
                 }
                 Err(e) => {
-                    eprintln!("haste parse error: {e:#}");
-                    let _ = req.respond(
-                        Response::from_string(format!("parse error: {e}"))
-                            .with_status_code(StatusCode(500)),
-                    );
+                    respond_parse_error(req, "POST /", &e);
                 }
             }
         }
