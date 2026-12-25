@@ -28,7 +28,7 @@ cargo build --release
 
 ## HTTP Endpoints
 
-Listens on `0.0.0.0:5600` by default (override via `PORT` or `-port`, and `BIND_HOST` or `-bind`):
+Listens dual-stack on `[::]:5600` (falling back to `0.0.0.0:5600` if IPv6 is disabled; override via `PORT` or `-port`, and `BIND_HOST` or `-bind`):
 
 * `GET /blob?replay_url=<url>` — streams, decompresses (`.dem`, `.dem.bz2`, `.dem.zst`), and parses a replay into the `CreateParsedDataBlob` JSON format.
 * `POST /blob` — parses a replay request body into the `CreateParsedDataBlob` JSON format.

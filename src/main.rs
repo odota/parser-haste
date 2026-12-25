@@ -102,7 +102,7 @@ fn resolve_workers() -> usize {
 }
 
 fn print_usage() {
-    eprintln!("Usage: odota-parser-haste [-serve] [-port 5600] [-bind 0.0.0.0]");
+    eprintln!("Usage: odota-parser-haste [-serve] [-port 5600] [-bind [::]]");
     eprintln!("   or: odota-parser-haste -file <replay.dem> [-out <file|discard>] [-blob] [-stats]");
 }
 
@@ -114,7 +114,10 @@ fn main() -> Result<()> {
     let mut stats_out = false;
     let mut serve = false;
     let mut cli_port: Option<u16> = None;
-    let mut bind_host = env::var("BIND_HOST").unwrap_or_else(|_| "0.0.0.0".to_string());
+    let mut bind_host: Option<String> = env::var("BIND_HOST")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
 
     let mut i = 1;
     while i < args.len() {
@@ -148,7 +151,7 @@ fn main() -> Result<()> {
             "-bind" | "--bind" => {
                 i += 1;
                 if let Some(b) = args.get(i) {
-                    bind_host = b.clone();
+                    bind_host = Some(b.clone());
                 }
             }
             "-h" | "--help" => {
@@ -164,7 +167,7 @@ fn main() -> Result<()> {
 
     if serve || file_path.is_none() {
         let port = resolve_port(cli_port);
-        return run_server(&bind_host, port);
+        return run_server(bind_host.as_deref(), port);
     }
 
     let path = file_path.unwrap();
@@ -675,9 +678,26 @@ fn handle_parse_request(mut req: tiny_http::Request, total: &AtomicI64) {
     }
 }
 
-fn run_server(bind_host: &str, port: u16) -> Result<()> {
-    let addr = format!("{bind_host}:{port}");
-    let server = Server::http(&addr).map_err(|e| anyhow::anyhow!("bind {addr}: {e}"))?;
+fn run_server(bind_host: Option<&str>, port: u16) -> Result<()> {
+    let (addr, server) = match bind_host {
+        Some(host) => {
+            let addr = format!("{host}:{port}");
+            let srv = Server::http(&addr).map_err(|e| anyhow::anyhow!("bind {addr}: {e}"))?;
+            (addr, srv)
+        }
+        None => {
+            let v6_addr = format!("[::]:{port}");
+            match Server::http(&v6_addr) {
+                Ok(srv) => (v6_addr, srv),
+                Err(_) => {
+                    let v4_addr = format!("0.0.0.0:{port}");
+                    let srv =
+                        Server::http(&v4_addr).map_err(|e| anyhow::anyhow!("bind {v4_addr}: {e}"))?;
+                    (v4_addr, srv)
+                }
+            }
+        }
+    };
     let max_workers = resolve_workers();
     let total_parses = Arc::new(AtomicI64::new(0));
     let active_parses = Arc::new(AtomicUsize::new(0));
