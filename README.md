@@ -1,6 +1,6 @@
 # parser-haste
 
-High-performance Rust Dota 2 replay parser for OpenDota parse nodes, built on a customized [`blukai/haste`](https://github.com/blukai/haste) engine with full `/blob` parity against [`odota/parser`](https://github.com/odota/parser) (Clarity).
+High-performance Rust Dota 2 replay parser for OpenDota parse nodes, built on [`odota/haste`](https://github.com/odota/haste) (fork of [`blukai/haste`](https://github.com/blukai/haste)) with full `/blob` parity against [`odota/parser`](https://github.com/odota/parser) (Clarity).
 
 ## Quickstart
 

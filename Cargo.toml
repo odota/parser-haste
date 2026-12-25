@@ -9,7 +9,7 @@ anyhow = "1.0"
 bzip2 = "0.5"
 foldhash = "0.2"
 hashbrown = { version = "0.17", features = ["serde"] }
-haste = { path = "vendor/haste", features = ["dota2"] }
+haste = { git = "https://github.com/odota/haste.git", rev = "68fed2b448aab446fd816fbf24ced04c85e041e3", features = ["dota2"] }
 indexmap = { version = "2", features = ["serde"] }
 prost = "0.13"
 serde = { version = "1.0", features = ["derive"] }
