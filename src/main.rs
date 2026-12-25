@@ -10,6 +10,7 @@ use std::env;
 use std::fs::File;
 use std::io::{self, BufRead, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs, UdpSocket};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex, mpsc};
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -558,6 +559,23 @@ impl Drop for ActiveGuard {
     }
 }
 
+fn parse_reader_safe<R: Read + Send + 'static>(
+    reader: R,
+    opts: ParseOptions,
+) -> Result<(Vec<u8>, crate::parser::ParseStats)> {
+    match catch_unwind(AssertUnwindSafe(|| parse_reader(reader, opts))) {
+        Ok(res) => res,
+        Err(payload) => {
+            let msg = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(|s| s.as_str()))
+                .unwrap_or("unknown panic");
+            bail!("parser panicked: {msg}");
+        }
+    }
+}
+
 fn handle_parse_request(mut req: tiny_http::Request, total: &AtomicI64) {
     let url = req.url().to_string();
     let (path, query) = url.split_once('?').unwrap_or((url.as_str(), ""));
@@ -579,7 +597,7 @@ fn handle_parse_request(mut req: tiny_http::Request, total: &AtomicI64) {
                 return;
             }
             let parsed = match http_get_replay(&replay_url) {
-                Ok(reader) => parse_reader(
+                Ok(reader) => parse_reader_safe(
                     reader,
                     ParseOptions {
                         max_pings: 10000,
@@ -597,7 +615,7 @@ fn handle_parse_request(mut req: tiny_http::Request, total: &AtomicI64) {
                     let _ = req.respond(Response::from_data(bytes).with_header(header));
                 }
                 Err(e) => {
-                    eprintln!("haste blob parse error: {e:#}");
+                    eprintln!("haste blob parse error ({replay_url}): {e:#}");
                     let _ = req.respond(
                         Response::from_string(format!("parse error: {e}"))
                             .with_status_code(StatusCode(500)),
@@ -614,7 +632,7 @@ fn handle_parse_request(mut req: tiny_http::Request, total: &AtomicI64) {
                 );
                 return;
             }
-            let parsed = parse_reader(
+            let parsed = parse_reader_safe(
                 io::Cursor::new(body),
                 ParseOptions {
                     max_pings: 10000,
@@ -648,7 +666,7 @@ fn handle_parse_request(mut req: tiny_http::Request, total: &AtomicI64) {
                 );
                 return;
             }
-            let parsed = parse_reader(
+            let parsed = parse_reader_safe(
                 io::Cursor::new(body),
                 ParseOptions {
                     max_pings: 10000,
