@@ -10,7 +10,7 @@ use std::env;
 use std::fs::File;
 use std::io::{self, BufRead, Read, Write};
 use std::net::{TcpStream, UdpSocket};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, mpsc};
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -86,7 +86,7 @@ fn resolve_port(cli_port: Option<u16>) -> u16 {
 }
 
 fn resolve_workers() -> usize {
-    for var in ["MAX_PARSES", "MAX_THREADS"] {
+    for var in ["MAX_THREADS", "MAX_PARSES"] {
         if let Ok(raw) = env::var(var) {
             if let Ok(n) = raw.trim().parse::<usize>() {
                 if n > 0 {
@@ -96,8 +96,8 @@ fn resolve_workers() -> usize {
         }
     }
     std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(2)
+        .map(|n| n.get() * 3)
+        .unwrap_or(6)
         .max(2)
 }
 
@@ -382,14 +382,160 @@ fn spawn_registry_heartbeat(port: u16, workers: usize) {
     });
 }
 
+fn try_acquire_slot(active: &AtomicUsize, limit: usize) -> bool {
+    let mut cur = active.load(Ordering::Relaxed);
+    loop {
+        if cur >= limit {
+            return false;
+        }
+        match active.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Relaxed) {
+            Ok(_) => return true,
+            Err(next) => cur = next,
+        }
+    }
+}
+
+struct ActiveGuard(Arc<AtomicUsize>);
+
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn handle_parse_request(mut req: tiny_http::Request, total: &AtomicI64) {
+    let url = req.url().to_string();
+    let (path, query) = url.split_once('?').unwrap_or((url.as_str(), ""));
+    let method = req.method().clone();
+
+    match (method, path) {
+        (Method::Get, "/blob") => {
+            let Some(replay_url) = query_param(&url, "replay_url") else {
+                let _ = req.respond(
+                    Response::from_string("missing replay_url").with_status_code(StatusCode(400)),
+                );
+                return;
+            };
+            if !replay_url.starts_with("http://") {
+                let _ = req.respond(
+                    Response::from_string("invalid replay_url (expected http://)")
+                        .with_status_code(StatusCode(400)),
+                );
+                return;
+            }
+            let parsed = match http_get_replay(&replay_url) {
+                Ok(reader) => parse_reader(
+                    reader,
+                    ParseOptions {
+                        max_pings: 10000,
+                        collect_stats: false,
+                        blob: true,
+                    },
+                ),
+                Err(e) => Err(anyhow::anyhow!("fetch replay_url failed: {e}")),
+            };
+
+            match parsed {
+                Ok((bytes, _)) => {
+                    total.fetch_add(1, Ordering::Relaxed);
+                    let header = Header::from_bytes("Content-Type", "application/json").unwrap();
+                    let _ = req.respond(Response::from_data(bytes).with_header(header));
+                }
+                Err(e) => {
+                    eprintln!("haste blob parse error: {e:#}");
+                    let _ = req.respond(
+                        Response::from_string(format!("parse error: {e}"))
+                            .with_status_code(StatusCode(500)),
+                    );
+                }
+            }
+        }
+        (Method::Post, "/blob") => {
+            let mut body = Vec::with_capacity(32 * 1024 * 1024);
+            if let Err(e) = req.as_reader().read_to_end(&mut body) {
+                let _ = req.respond(
+                    Response::from_string(format!("read error: {e}"))
+                        .with_status_code(StatusCode(400)),
+                );
+                return;
+            }
+            let parsed = parse_reader(
+                io::Cursor::new(body),
+                ParseOptions {
+                    max_pings: 10000,
+                    collect_stats: false,
+                    blob: true,
+                },
+            );
+
+            match parsed {
+                Ok((bytes, _)) => {
+                    total.fetch_add(1, Ordering::Relaxed);
+                    let header = Header::from_bytes("Content-Type", "application/json").unwrap();
+                    let _ = req.respond(Response::from_data(bytes).with_header(header));
+                }
+                Err(e) => {
+                    eprintln!("haste blob parse error: {e:#}");
+                    let _ = req.respond(
+                        Response::from_string(format!("parse error: {e}"))
+                            .with_status_code(StatusCode(500)),
+                    );
+                }
+            }
+        }
+        (Method::Post, "/") => {
+            let blob = query.contains("blob");
+            let mut body = Vec::with_capacity(32 * 1024 * 1024);
+            if let Err(e) = req.as_reader().read_to_end(&mut body) {
+                let _ = req.respond(
+                    Response::from_string(format!("read error: {e}"))
+                        .with_status_code(StatusCode(400)),
+                );
+                return;
+            }
+            let parsed = parse_reader(
+                io::Cursor::new(body),
+                ParseOptions {
+                    max_pings: 10000,
+                    collect_stats: false,
+                    blob,
+                },
+            );
+
+            match parsed {
+                Ok((bytes, _)) => {
+                    total.fetch_add(1, Ordering::Relaxed);
+                    let content_type = if blob {
+                        "application/json"
+                    } else {
+                        "application/x-ndjson"
+                    };
+                    let header = Header::from_bytes("Content-Type", content_type).unwrap();
+                    let _ = req.respond(Response::from_data(bytes).with_header(header));
+                }
+                Err(e) => {
+                    eprintln!("haste parse error: {e:#}");
+                    let _ = req.respond(
+                        Response::from_string(format!("parse error: {e}"))
+                            .with_status_code(StatusCode(500)),
+                    );
+                }
+            }
+        }
+        _ => {
+            let _ =
+                req.respond(Response::from_string("not found").with_status_code(StatusCode(404)));
+        }
+    }
+}
+
 fn run_server(bind_host: &str, port: u16) -> Result<()> {
     let addr = format!("{bind_host}:{port}");
-    let server = Arc::new(
-        Server::http(&addr).map_err(|e| anyhow::anyhow!("bind {addr}: {e}"))?,
-    );
+    let server = Server::http(&addr).map_err(|e| anyhow::anyhow!("bind {addr}: {e}"))?;
     let max_workers = resolve_workers();
     let total_parses = Arc::new(AtomicI64::new(0));
     let active_parses = Arc::new(AtomicUsize::new(0));
+    let rejected_requests = Arc::new(AtomicI64::new(0));
     let start_time = Instant::now();
 
     eprintln!(
@@ -398,167 +544,71 @@ fn run_server(bind_host: &str, port: u16) -> Result<()> {
 
     spawn_registry_heartbeat(port, max_workers);
 
+    let (tx, rx) = mpsc::channel::<tiny_http::Request>();
+    let rx = Arc::new(Mutex::new(rx));
+
     let mut handles = Vec::with_capacity(max_workers);
     for _ in 0..max_workers {
-        let srv = Arc::clone(&server);
+        let rx = Arc::clone(&rx);
         let total = Arc::clone(&total_parses);
         let active = Arc::clone(&active_parses);
-        let started = start_time;
 
         handles.push(std::thread::spawn(move || {
-            for mut req in srv.incoming_requests() {
-                let url = req.url().to_string();
-                let (path, query) = url.split_once('?').unwrap_or((url.as_str(), ""));
-                let method = req.method().clone();
-
-                match (method, path) {
-                    (Method::Get, "/healthz") => {
-                        let _ = req.respond(Response::from_string("ok\n"));
-                    }
-                    (Method::Get, "/stats") => {
-                        let body = serde_json::json!({
-                            "engine": "haste",
-                            "uptime_seconds": started.elapsed().as_secs(),
-                            "max_parses": max_workers,
-                            "active_parses": active.load(Ordering::Relaxed),
-                            "total_parses": total.load(Ordering::Relaxed),
-                        })
-                        .to_string();
-                        let header = Header::from_bytes("Content-Type", "application/json").unwrap();
-                        let _ = req.respond(Response::from_string(body).with_header(header));
-                    }
-                    (Method::Get, "/blob") => {
-                        let Some(replay_url) = query_param(&url, "replay_url") else {
-                            let _ = req.respond(
-                                Response::from_string("missing replay_url")
-                                    .with_status_code(StatusCode(400)),
-                            );
-                            continue;
-                        };
-                        if !replay_url.starts_with("http://") {
-                            let _ = req.respond(
-                                Response::from_string("invalid replay_url (expected http://)")
-                                    .with_status_code(StatusCode(400)),
-                            );
-                            continue;
-                        }
-                        active.fetch_add(1, Ordering::Relaxed);
-                        let parsed = match http_get_replay(&replay_url) {
-                            Ok(reader) => parse_reader(
-                                reader,
-                                ParseOptions {
-                                    max_pings: 10000,
-                                    collect_stats: false,
-                                    blob: true,
-                                },
-                            ),
-                            Err(e) => Err(anyhow::anyhow!("fetch replay_url failed: {e}")),
-                        };
-                        active.fetch_sub(1, Ordering::Relaxed);
-
-                        match parsed {
-                            Ok((bytes, _)) => {
-                                total.fetch_add(1, Ordering::Relaxed);
-                                let header =
-                                    Header::from_bytes("Content-Type", "application/json").unwrap();
-                                let _ = req.respond(Response::from_data(bytes).with_header(header));
-                            }
-                            Err(e) => {
-                                eprintln!("haste blob parse error: {e:#}");
-                                let _ = req.respond(
-                                    Response::from_string(format!("parse error: {e}"))
-                                        .with_status_code(StatusCode(500)),
-                                );
-                            }
-                        }
-                    }
-                    (Method::Post, "/blob") => {
-                        let mut body = Vec::with_capacity(32 * 1024 * 1024);
-                        if let Err(e) = req.as_reader().read_to_end(&mut body) {
-                            let _ = req.respond(
-                                Response::from_string(format!("read error: {e}"))
-                                    .with_status_code(StatusCode(400)),
-                            );
-                            continue;
-                        }
-                        active.fetch_add(1, Ordering::Relaxed);
-                        let parsed = parse_reader(
-                            io::Cursor::new(body),
-                            ParseOptions {
-                                max_pings: 10000,
-                                collect_stats: false,
-                                blob: true,
-                            },
-                        );
-                        active.fetch_sub(1, Ordering::Relaxed);
-
-                        match parsed {
-                            Ok((bytes, _)) => {
-                                total.fetch_add(1, Ordering::Relaxed);
-                                let header =
-                                    Header::from_bytes("Content-Type", "application/json").unwrap();
-                                let _ = req.respond(Response::from_data(bytes).with_header(header));
-                            }
-                            Err(e) => {
-                                eprintln!("haste blob parse error: {e:#}");
-                                let _ = req.respond(
-                                    Response::from_string(format!("parse error: {e}"))
-                                        .with_status_code(StatusCode(500)),
-                                );
-                            }
-                        }
-                    }
-                    (Method::Post, "/") => {
-                        let blob = query.contains("blob");
-                        let mut body = Vec::with_capacity(32 * 1024 * 1024);
-                        if let Err(e) = req.as_reader().read_to_end(&mut body) {
-                            let _ = req.respond(
-                                Response::from_string(format!("read error: {e}"))
-                                    .with_status_code(StatusCode(400)),
-                            );
-                            continue;
-                        }
-                        active.fetch_add(1, Ordering::Relaxed);
-                        let parsed = parse_reader(
-                            io::Cursor::new(body),
-                            ParseOptions {
-                                max_pings: 10000,
-                                collect_stats: false,
-                                blob,
-                            },
-                        );
-                        active.fetch_sub(1, Ordering::Relaxed);
-
-                        match parsed {
-                            Ok((bytes, _)) => {
-                                total.fetch_add(1, Ordering::Relaxed);
-                                let content_type = if blob {
-                                    "application/json"
-                                } else {
-                                    "application/x-ndjson"
-                                };
-                                let header = Header::from_bytes("Content-Type", content_type).unwrap();
-                                let _ = req.respond(Response::from_data(bytes).with_header(header));
-                            }
-                            Err(e) => {
-                                eprintln!("haste parse error: {e:#}");
-                                let _ = req.respond(
-                                    Response::from_string(format!("parse error: {e}"))
-                                        .with_status_code(StatusCode(500)),
-                                );
-                            }
-                        }
-                    }
-                    _ => {
-                        let _ = req.respond(
-                            Response::from_string("not found").with_status_code(StatusCode(404)),
-                        );
-                    }
-                }
+            loop {
+                let req = {
+                    let guard = rx.lock().unwrap();
+                    guard.recv()
+                };
+                let Ok(req) = req else {
+                    break;
+                };
+                let _active_guard = ActiveGuard(Arc::clone(&active));
+                handle_parse_request(req, &total);
             }
         }));
     }
 
+    for req in server.incoming_requests() {
+        let url = req.url();
+        let path = url.split('?').next().unwrap_or("/");
+        match (req.method(), path) {
+            (Method::Get, "/healthz") => {
+                let _ = req.respond(Response::from_string("ok\n"));
+            }
+            (Method::Get, "/stats") => {
+                let body = serde_json::json!({
+                    "engine": "haste",
+                    "uptime_seconds": start_time.elapsed().as_secs(),
+                    "max_parses": max_workers,
+                    "active_parses": active_parses.load(Ordering::Relaxed),
+                    "total_parses": total_parses.load(Ordering::Relaxed),
+                    "rejected_requests": rejected_requests.load(Ordering::Relaxed),
+                })
+                .to_string();
+                let header = Header::from_bytes("Content-Type", "application/json").unwrap();
+                let _ = req.respond(Response::from_string(body).with_header(header));
+            }
+            (Method::Get, "/blob") | (Method::Post, "/blob") | (Method::Post, "/") => {
+                if !try_acquire_slot(&active_parses, max_workers) {
+                    rejected_requests.fetch_add(1, Ordering::Relaxed);
+                    let _ = req.respond(
+                        Response::from_string("server busy").with_status_code(StatusCode(503)),
+                    );
+                    continue;
+                }
+                if tx.send(req).is_err() {
+                    active_parses.fetch_sub(1, Ordering::AcqRel);
+                    break;
+                }
+            }
+            _ => {
+                let _ = req
+                    .respond(Response::from_string("not found").with_status_code(StatusCode(404)));
+            }
+        }
+    }
+
+    drop(tx);
     for h in handles {
         let _ = h.join();
     }
