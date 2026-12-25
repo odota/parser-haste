@@ -303,7 +303,7 @@ dependencies = [
 [[package]]
 name = "haste"
 version = "0.0.0"
-source = "git+https://github.com/odota/haste.git?rev=4ac1bb394f5d66a03cdaffef1818aabcda614b02#4ac1bb394f5d66a03cdaffef1818aabcda614b02"
+source = "git+https://github.com/odota/haste.git?rev=95c2b062c74fa3ec25b65468a6049ae5a8a17c96#95c2b062c74fa3ec25b65468a6049ae5a8a17c96"
 dependencies = [
  "haste_core",
 ]
@@ -311,7 +311,7 @@ dependencies = [
 [[package]]
 name = "haste_core"
 version = "0.0.0"
-source = "git+https://github.com/odota/haste.git?rev=4ac1bb394f5d66a03cdaffef1818aabcda614b02#4ac1bb394f5d66a03cdaffef1818aabcda614b02"
+source = "git+https://github.com/odota/haste.git?rev=95c2b062c74fa3ec25b65468a6049ae5a8a17c96#95c2b062c74fa3ec25b65468a6049ae5a8a17c96"
 dependencies = [
  "anyhow",
  "haste_vartype",
@@ -325,7 +325,7 @@ dependencies = [
 [[package]]
 name = "haste_vartype"
 version = "0.0.0"
-source = "git+https://github.com/odota/haste.git?rev=4ac1bb394f5d66a03cdaffef1818aabcda614b02#4ac1bb394f5d66a03cdaffef1818aabcda614b02"
+source = "git+https://github.com/odota/haste.git?rev=95c2b062c74fa3ec25b65468a6049ae5a8a17c96#95c2b062c74fa3ec25b65468a6049ae5a8a17c96"
 
 [[package]]
 name = "heck"
