@@ -221,15 +221,21 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(180);
 
 fn connect_with_timeout(addr: &str, timeout: Duration) -> io::Result<TcpStream> {
+    let mut addrs: Vec<_> = addr.to_socket_addrs()?.collect();
+    // Prefer IPv4 addresses so dual-stack hosts query /ip over IPv4 and register their IPv4 address.
+    addrs.sort_by_key(|a| !a.is_ipv4());
     let mut last_err = None;
-    for sock_addr in addr.to_socket_addrs()? {
+    for sock_addr in addrs {
         match TcpStream::connect_timeout(&sock_addr, timeout) {
             Ok(stream) => return Ok(stream),
             Err(e) => last_err = Some(e),
         }
     }
     Err(last_err.unwrap_or_else(|| {
-        io::Error::new(io::ErrorKind::AddrNotAvailable, format!("could not resolve {addr}"))
+        io::Error::new(
+            io::ErrorKind::AddrNotAvailable,
+            format!("could not resolve {addr}"),
+        )
     }))
 }
 
