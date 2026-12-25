@@ -9,7 +9,7 @@ mod wards;
 use std::env;
 use std::fs::File;
 use std::io::{self, BufRead, Read, Write};
-use std::net::{TcpStream, UdpSocket};
+use std::net::{TcpStream, ToSocketAddrs, UdpSocket};
 use std::sync::{Arc, Mutex, mpsc};
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -214,10 +214,109 @@ fn split_http_url(url: &str) -> Result<(&str, String, &str)> {
     Ok((host_port, connect_addr, path))
 }
 
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(180);
+
+fn connect_with_timeout(addr: &str, timeout: Duration) -> io::Result<TcpStream> {
+    let mut last_err = None;
+    for sock_addr in addr.to_socket_addrs()? {
+        match TcpStream::connect_timeout(&sock_addr, timeout) {
+            Ok(stream) => return Ok(stream),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        io::Error::new(io::ErrorKind::AddrNotAvailable, format!("could not resolve {addr}"))
+    }))
+}
+
+struct ChunkedReader<R> {
+    inner: R,
+    remaining: usize,
+    done: bool,
+    need_crlf: bool,
+}
+
+impl<R: BufRead> ChunkedReader<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            remaining: 0,
+            done: false,
+            need_crlf: false,
+        }
+    }
+}
+
+impl<R: BufRead> Read for ChunkedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.done || buf.is_empty() {
+            return Ok(0);
+        }
+        while self.remaining == 0 {
+            if self.need_crlf {
+                let mut crlf = String::new();
+                self.inner.read_line(&mut crlf)?;
+                self.need_crlf = false;
+            }
+            let mut size_line = String::new();
+            let n = self.inner.read_line(&mut size_line)?;
+            if n == 0 {
+                self.done = true;
+                return Ok(0);
+            }
+            let hex = size_line.split(';').next().unwrap_or("").trim();
+            let size = usize::from_str_radix(hex, 16).map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("invalid chunk size '{hex}': {e}"),
+                )
+            })?;
+            if size == 0 {
+                self.done = true;
+                return Ok(0);
+            }
+            self.remaining = size;
+        }
+
+        let to_read = buf.len().min(self.remaining);
+        let n = self.inner.read(&mut buf[..to_read])?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "unexpected EOF in chunked body",
+            ));
+        }
+        self.remaining -= n;
+        if self.remaining == 0 {
+            self.need_crlf = true;
+        }
+        Ok(n)
+    }
+}
+
+struct DeadlineReader<R> {
+    inner: R,
+    deadline: Instant,
+}
+
+impl<R: Read> Read for DeadlineReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if Instant::now() >= self.deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "download exceeded total timeout",
+            ));
+        }
+        self.inner.read(buf)
+    }
+}
+
 fn http_get_replay(url: &str) -> Result<Box<dyn Read + Send>> {
     let (host_port, connect_addr, path) = split_http_url(url)?;
-    let mut stream = TcpStream::connect(&connect_addr)?;
-    stream.set_read_timeout(Some(Duration::from_secs(120)))?;
+    let deadline = Instant::now() + DOWNLOAD_TIMEOUT;
+    let mut stream = connect_with_timeout(&connect_addr, CONNECT_TIMEOUT)?;
+    stream.set_read_timeout(Some(Duration::from_secs(60)))?;
     stream.set_write_timeout(Some(Duration::from_secs(30)))?;
 
     let req = format!(
@@ -239,6 +338,7 @@ fn http_get_replay(url: &str) -> Result<Box<dyn Read + Send>> {
     }
 
     let mut content_length: Option<u64> = None;
+    let mut is_chunked = false;
     loop {
         let mut line = String::new();
         let n = reader.read_line(&mut line)?;
@@ -248,20 +348,35 @@ fn http_get_replay(url: &str) -> Result<Box<dyn Read + Send>> {
         if let Some((k, v)) = line.split_once(':') {
             if k.eq_ignore_ascii_case("content-length") {
                 content_length = v.trim().parse().ok();
+            } else if k.eq_ignore_ascii_case("transfer-encoding")
+                && v.to_ascii_lowercase().contains("chunked")
+            {
+                is_chunked = true;
             }
         }
     }
 
-    if let Some(len) = content_length {
-        Ok(Box::new(reader.take(len)))
+    if is_chunked {
+        Ok(Box::new(DeadlineReader {
+            inner: ChunkedReader::new(reader),
+            deadline,
+        }))
+    } else if let Some(len) = content_length {
+        Ok(Box::new(DeadlineReader {
+            inner: reader.take(len),
+            deadline,
+        }))
     } else {
-        Ok(Box::new(reader))
+        Ok(Box::new(DeadlineReader {
+            inner: reader,
+            deadline,
+        }))
     }
 }
 
 fn http_request_simple(method: &str, url: &str) -> Result<String> {
     let (host_port, connect_addr, path) = split_http_url(url)?;
-    let mut stream = TcpStream::connect(&connect_addr)?;
+    let mut stream = connect_with_timeout(&connect_addr, CONNECT_TIMEOUT)?;
     stream.set_read_timeout(Some(Duration::from_secs(30)))?;
     stream.set_write_timeout(Some(Duration::from_secs(15)))?;
 
@@ -274,15 +389,46 @@ fn http_request_simple(method: &str, url: &str) -> Result<String> {
     let mut reader = io::BufReader::new(stream);
     let mut status_line = String::new();
     reader.read_line(&mut status_line)?;
+    let status_code: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+
+    let mut content_length: Option<u64> = None;
+    let mut is_chunked = false;
     loop {
         let mut line = String::new();
         let n = reader.read_line(&mut line)?;
         if n == 0 || line == "\r\n" || line == "\n" {
             break;
         }
+        if let Some((k, v)) = line.split_once(':') {
+            if k.eq_ignore_ascii_case("content-length") {
+                content_length = v.trim().parse().ok();
+            } else if k.eq_ignore_ascii_case("transfer-encoding")
+                && v.to_ascii_lowercase().contains("chunked")
+            {
+                is_chunked = true;
+            }
+        }
     }
+
     let mut body = String::new();
-    reader.read_to_string(&mut body)?;
+    if is_chunked {
+        ChunkedReader::new(reader).read_to_string(&mut body)?;
+    } else if let Some(len) = content_length {
+        reader.take(len).read_to_string(&mut body)?;
+    } else {
+        reader.read_to_string(&mut body)?;
+    }
+
+    if !(200..300).contains(&status_code) {
+        bail!(
+            "HTTP {method} {url} failed with status {status_code} ({})",
+            status_line.trim()
+        );
+    }
     Ok(body)
 }
 
