@@ -6,13 +6,14 @@ mod stream;
 mod visitors;
 mod wards;
 
+use std::collections::VecDeque;
 use std::env;
 use std::fs::File;
 use std::io::{self, BufRead, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs, UdpSocket};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::{Arc, Mutex, mpsc};
-use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock, mpsc};
+use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
@@ -551,11 +552,11 @@ fn try_acquire_slot(active: &AtomicUsize, limit: usize) -> bool {
     }
 }
 
-struct ActiveGuard(Arc<AtomicUsize>);
+struct ActiveGuard(Arc<ServerStats>);
 
 impl Drop for ActiveGuard {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
+        self.0.active_parses.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -641,10 +642,313 @@ fn parse_reader_safe<R: Read + Send + 'static>(
     }
 }
 
-fn handle_parse_request(mut req: tiny_http::Request, total: &AtomicI64) {
+const SAMPLE_LIMIT: usize = 1024;
+const PARSE_WINDOW: Duration = Duration::from_secs(3600);
+
+struct Reservoir {
+    samples: Vec<u64>,
+    rng_state: u64,
+}
+
+impl Reservoir {
+    fn new() -> Self {
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0x9e37_79b9_7f4a_7c15)
+            | 1;
+        Self {
+            samples: Vec::with_capacity(SAMPLE_LIMIT),
+            rng_state: seed,
+        }
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.rng_state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.rng_state = x;
+        x
+    }
+
+    fn record(&mut self, count: u64, value: u64) {
+        if self.samples.len() < SAMPLE_LIMIT {
+            self.samples.push(value);
+        } else if count > 0 {
+            let idx = (self.next_u64() % count) as usize;
+            if idx < SAMPLE_LIMIT {
+                self.samples[idx] = value;
+            }
+        }
+    }
+
+    fn p50(&self) -> Option<u64> {
+        if self.samples.is_empty() {
+            return None;
+        }
+        let mut sorted = self.samples.clone();
+        sorted.sort_unstable();
+        Some(sorted[(sorted.len() - 1) / 2])
+    }
+}
+
+struct ServerStats {
+    start_time: Instant,
+    instance_type: RwLock<String>,
+    cpu_manufacturer: String,
+    max_parses: usize,
+    active_parses: AtomicUsize,
+    total_parses: AtomicU64,
+    rejected_requests: AtomicI64,
+    download_timeouts: AtomicU64,
+    parse_times: Mutex<Reservoir>,
+    parse_timestamps: Mutex<VecDeque<Instant>>,
+}
+
+impl ServerStats {
+    fn new(max_parses: usize) -> Self {
+        let arch = match std::env::consts::ARCH {
+            "x86_64" => "amd64",
+            other => other,
+        };
+        let cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        Self {
+            start_time: Instant::now(),
+            instance_type: RwLock::new(format!("{arch}-{cores}c")),
+            cpu_manufacturer: detect_cpu_manufacturer(),
+            max_parses,
+            active_parses: AtomicUsize::new(0),
+            total_parses: AtomicU64::new(0),
+            rejected_requests: AtomicI64::new(0),
+            download_timeouts: AtomicU64::new(0),
+            parse_times: Mutex::new(Reservoir::new()),
+            parse_timestamps: Mutex::new(VecDeque::new()),
+        }
+    }
+
+    fn instance_type(&self) -> String {
+        self.instance_type
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    fn record_parse(&self, duration_ms: u64) {
+        let count = self.total_parses.fetch_add(1, Ordering::Relaxed) + 1;
+        if let Ok(mut res) = self.parse_times.lock() {
+            res.record(count, duration_ms);
+        }
+        let now = Instant::now();
+        if let Ok(mut ts) = self.parse_timestamps.lock() {
+            ts.push_back(now);
+            prune_timestamps(&mut ts, now);
+        }
+    }
+
+    fn parses_in_last_60_minutes(&self) -> usize {
+        let now = Instant::now();
+        if let Ok(mut ts) = self.parse_timestamps.lock() {
+            prune_timestamps(&mut ts, now);
+            ts.len()
+        } else {
+            0
+        }
+    }
+
+    fn to_json(&self) -> String {
+        let uptime_secs = self.start_time.elapsed().as_secs_f64();
+        let window_secs = uptime_secs.min(PARSE_WINDOW.as_secs_f64());
+        let parses_per_minute = if window_secs > 0.0 {
+            self.parses_in_last_60_minutes() as f64 * 60.0 / window_secs
+        } else {
+            0.0
+        };
+        let p50_parse_time_ms = self.parse_times.lock().ok().and_then(|r| r.p50());
+
+        serde_json::json!({
+            "engine": "haste",
+            "instance_type": self.instance_type(),
+            "cpu_manufacturer": self.cpu_manufacturer,
+            "uptime_seconds": uptime_secs,
+            "total_parses": self.total_parses.load(Ordering::Relaxed),
+            "parses_per_minute": parses_per_minute,
+            "p50_parse_time_ms": p50_parse_time_ms,
+            "download_timeouts": self.download_timeouts.load(Ordering::Relaxed),
+            "active_parses": self.active_parses.load(Ordering::Relaxed),
+            "max_parses": self.max_parses,
+            "rejected_requests": self.rejected_requests.load(Ordering::Relaxed),
+        })
+        .to_string()
+    }
+}
+
+fn prune_timestamps(ts: &mut VecDeque<Instant>, now: Instant) {
+    while let Some(&front) = ts.front() {
+        if now.saturating_duration_since(front) >= PARSE_WINDOW {
+            ts.pop_front();
+        } else {
+            break;
+        }
+    }
+}
+
+fn detect_cpu_manufacturer() -> String {
+    let mut vendor_id: Option<String> = None;
+    let mut model_name: Option<String> = None;
+    if let Ok(content) = std::fs::read_to_string("/proc/cpuinfo") {
+        for line in content.lines() {
+            if vendor_id.is_some() && model_name.is_some() {
+                break;
+            }
+            let Some((k, v)) = line.split_once(':') else {
+                continue;
+            };
+            let key = k.trim();
+            let val = v.trim();
+            if vendor_id.is_none() && key == "vendor_id" {
+                vendor_id = Some(val.to_string());
+            } else if model_name.is_none() && key == "model name" {
+                model_name = Some(val.to_string());
+            }
+        }
+    }
+    if let Some(v) = vendor_id.filter(|s| !s.is_empty()) {
+        return match v.as_str() {
+            "AuthenticAMD" => "AMD".to_string(),
+            "GenuineIntel" => "Intel".to_string(),
+            _ => v,
+        };
+    }
+    if let Some(m) = model_name {
+        if m.contains("Intel") {
+            return "Intel".to_string();
+        }
+        if m.contains("AMD") {
+            return "AMD".to_string();
+        }
+        if m.contains("Apple") {
+            return "Apple".to_string();
+        }
+        if m.contains("ARM") {
+            return "ARM".to_string();
+        }
+    }
+    "unknown".to_string()
+}
+
+fn http_metadata_request(
+    method: &str,
+    host: &str,
+    path: &str,
+    extra_header: (&str, &str),
+) -> Option<String> {
+    let timeout = Duration::from_secs(2);
+    let mut stream = connect_with_timeout(&format!("{host}:80"), timeout).ok()?;
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {host}\r\n{}: {}\r\nConnection: close\r\n\r\n",
+        extra_header.0, extra_header.1
+    );
+    stream.write_all(req.as_bytes()).ok()?;
+    let mut reader = io::BufReader::new(stream);
+    let mut status_line = String::new();
+    reader.read_line(&mut status_line).ok()?;
+    let status: u16 = status_line.split_whitespace().nth(1)?.parse().ok()?;
+    if status != 200 {
+        return None;
+    }
+    let mut is_chunked = false;
+    loop {
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).ok()?;
+        if n == 0 || line == "\r\n" || line == "\n" {
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("transfer-encoding")
+                && v.to_ascii_lowercase().contains("chunked")
+            {
+                is_chunked = true;
+            }
+        }
+    }
+    let mut body = String::new();
+    if is_chunked {
+        ChunkedReader::new(reader).read_to_string(&mut body).ok()?;
+    } else {
+        reader.read_to_string(&mut body).ok()?;
+    }
+    let trimmed = body.trim().replace(['\r', '\n'], "");
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+fn spawn_instance_type_detector(stats: Arc<ServerStats>) {
+    std::thread::spawn(move || {
+        // 1. GCE metadata
+        let detected = http_metadata_request(
+            "GET",
+            "metadata.google.internal",
+            "/computeMetadata/v1/instance/machine-type",
+            ("Metadata-Flavor", "Google"),
+        )
+        .and_then(|body| {
+            let t = body.rsplit('/').next().unwrap_or(&body).trim();
+            if t.is_empty() {
+                None
+            } else {
+                Some(t.to_string())
+            }
+        })
+        // 2. AWS IMDSv2
+        .or_else(|| {
+            let token = http_metadata_request(
+                "PUT",
+                "169.254.169.254",
+                "/latest/api/token",
+                ("X-aws-ec2-metadata-token-ttl-seconds", "60"),
+            )?;
+            http_metadata_request(
+                "GET",
+                "169.254.169.254",
+                "/latest/meta-data/instance-type",
+                ("X-aws-ec2-metadata-token", &token),
+            )
+        });
+
+        if let Some(inst) = detected {
+            eprintln!("Detected instance type: {inst}");
+            if let Ok(mut g) = stats.instance_type.write() {
+                *g = inst;
+            }
+        }
+    });
+}
+
+fn is_download_timeout(err: &anyhow::Error) -> bool {
+    for cause in err.chain() {
+        if let Some(io_err) = cause.downcast_ref::<io::Error>() {
+            if io_err.kind() == io::ErrorKind::TimedOut {
+                return true;
+            }
+        }
+    }
+    let msg = format!("{err:#}").to_ascii_lowercase();
+    msg.contains("timed out") || msg.contains("timeout") || msg.contains("deadline")
+}
+
+fn handle_parse_request(mut req: tiny_http::Request, stats: &ServerStats) {
     let url = req.url().to_string();
     let (path, query) = url.split_once('?').unwrap_or((url.as_str(), ""));
     let method = req.method().clone();
+    let inst_header = || Header::from_bytes("X-Instance-Type", stats.instance_type()).unwrap();
 
     match (method, path) {
         (Method::Get, "/blob") => {
@@ -664,6 +968,9 @@ fn handle_parse_request(mut req: tiny_http::Request, total: &AtomicI64) {
             let reader = match http_get_replay(&replay_url) {
                 Ok(r) => r,
                 Err(e) => {
+                    if is_download_timeout(&e) {
+                        stats.download_timeouts.fetch_add(1, Ordering::Relaxed);
+                    }
                     eprintln!("fetch replay_url failed ({replay_url}): {e:#}");
                     let _ = req.respond(
                         Response::from_string(format!("fetch replay_url failed: {e}"))
@@ -672,6 +979,7 @@ fn handle_parse_request(mut req: tiny_http::Request, total: &AtomicI64) {
                     return;
                 }
             };
+            let t0 = Instant::now();
             let parsed = parse_reader_safe(
                 reader,
                 ParseOptions {
@@ -683,11 +991,18 @@ fn handle_parse_request(mut req: tiny_http::Request, total: &AtomicI64) {
 
             match parsed {
                 Ok((bytes, _)) => {
-                    total.fetch_add(1, Ordering::Relaxed);
+                    stats.record_parse(t0.elapsed().as_millis() as u64);
                     let header = Header::from_bytes("Content-Type", "application/json").unwrap();
-                    let _ = req.respond(Response::from_data(bytes).with_header(header));
+                    let _ = req.respond(
+                        Response::from_data(bytes)
+                            .with_header(inst_header())
+                            .with_header(header),
+                    );
                 }
                 Err(e) => {
+                    if is_download_timeout(&e) {
+                        stats.download_timeouts.fetch_add(1, Ordering::Relaxed);
+                    }
                     respond_parse_error(req, &replay_url, &e);
                 }
             }
@@ -701,6 +1016,7 @@ fn handle_parse_request(mut req: tiny_http::Request, total: &AtomicI64) {
                 );
                 return;
             }
+            let t0 = Instant::now();
             let parsed = parse_reader_safe(
                 io::Cursor::new(body),
                 ParseOptions {
@@ -712,9 +1028,13 @@ fn handle_parse_request(mut req: tiny_http::Request, total: &AtomicI64) {
 
             match parsed {
                 Ok((bytes, _)) => {
-                    total.fetch_add(1, Ordering::Relaxed);
+                    stats.record_parse(t0.elapsed().as_millis() as u64);
                     let header = Header::from_bytes("Content-Type", "application/json").unwrap();
-                    let _ = req.respond(Response::from_data(bytes).with_header(header));
+                    let _ = req.respond(
+                        Response::from_data(bytes)
+                            .with_header(inst_header())
+                            .with_header(header),
+                    );
                 }
                 Err(e) => {
                     respond_parse_error(req, "POST /blob", &e);
@@ -731,6 +1051,7 @@ fn handle_parse_request(mut req: tiny_http::Request, total: &AtomicI64) {
                 );
                 return;
             }
+            let t0 = Instant::now();
             let parsed = parse_reader_safe(
                 io::Cursor::new(body),
                 ParseOptions {
@@ -742,14 +1063,18 @@ fn handle_parse_request(mut req: tiny_http::Request, total: &AtomicI64) {
 
             match parsed {
                 Ok((bytes, _)) => {
-                    total.fetch_add(1, Ordering::Relaxed);
+                    stats.record_parse(t0.elapsed().as_millis() as u64);
                     let content_type = if blob {
                         "application/json"
                     } else {
                         "application/x-ndjson"
                     };
                     let header = Header::from_bytes("Content-Type", content_type).unwrap();
-                    let _ = req.respond(Response::from_data(bytes).with_header(header));
+                    let _ = req.respond(
+                        Response::from_data(bytes)
+                            .with_header(inst_header())
+                            .with_header(header),
+                    );
                 }
                 Err(e) => {
                     respond_parse_error(req, "POST /", &e);
@@ -784,10 +1109,8 @@ fn run_server(bind_host: Option<&str>, port: u16) -> Result<()> {
         }
     };
     let max_workers = resolve_workers();
-    let total_parses = Arc::new(AtomicI64::new(0));
-    let active_parses = Arc::new(AtomicUsize::new(0));
-    let rejected_requests = Arc::new(AtomicI64::new(0));
-    let start_time = Instant::now();
+    let stats = Arc::new(ServerStats::new(max_workers));
+    spawn_instance_type_detector(Arc::clone(&stats));
 
     eprintln!(
         "odota-parser-haste listening on http://{addr} (mode=stream, workers={max_workers}, engine=blukai/haste)"
@@ -801,8 +1124,7 @@ fn run_server(bind_host: Option<&str>, port: u16) -> Result<()> {
     let mut handles = Vec::with_capacity(max_workers);
     for _ in 0..max_workers {
         let rx = Arc::clone(&rx);
-        let total = Arc::clone(&total_parses);
-        let active = Arc::clone(&active_parses);
+        let stats = Arc::clone(&stats);
 
         handles.push(std::thread::spawn(move || {
             loop {
@@ -813,8 +1135,8 @@ fn run_server(bind_host: Option<&str>, port: u16) -> Result<()> {
                 let Ok(req) = req else {
                     break;
                 };
-                let _active_guard = ActiveGuard(Arc::clone(&active));
-                handle_parse_request(req, &total);
+                let _active_guard = ActiveGuard(Arc::clone(&stats));
+                handle_parse_request(req, &stats);
             }
         }));
     }
@@ -827,28 +1149,26 @@ fn run_server(bind_host: Option<&str>, port: u16) -> Result<()> {
                 let _ = req.respond(Response::from_string("ok\n"));
             }
             (Method::Get, "/stats") => {
-                let body = serde_json::json!({
-                    "engine": "haste",
-                    "uptime_seconds": start_time.elapsed().as_secs(),
-                    "max_parses": max_workers,
-                    "active_parses": active_parses.load(Ordering::Relaxed),
-                    "total_parses": total_parses.load(Ordering::Relaxed),
-                    "rejected_requests": rejected_requests.load(Ordering::Relaxed),
-                })
-                .to_string();
+                let body = stats.to_json();
+                let inst_header =
+                    Header::from_bytes("X-Instance-Type", stats.instance_type()).unwrap();
                 let header = Header::from_bytes("Content-Type", "application/json").unwrap();
-                let _ = req.respond(Response::from_string(body).with_header(header));
+                let _ = req.respond(
+                    Response::from_string(body)
+                        .with_header(inst_header)
+                        .with_header(header),
+                );
             }
             (Method::Get, "/blob") | (Method::Post, "/blob") | (Method::Post, "/") => {
-                if !try_acquire_slot(&active_parses, max_workers) {
-                    rejected_requests.fetch_add(1, Ordering::Relaxed);
+                if !try_acquire_slot(&stats.active_parses, max_workers) {
+                    stats.rejected_requests.fetch_add(1, Ordering::Relaxed);
                     let _ = req.respond(
                         Response::from_string("server busy").with_status_code(StatusCode(503)),
                     );
                     continue;
                 }
                 if tx.send(req).is_err() {
-                    active_parses.fetch_sub(1, Ordering::AcqRel);
+                    stats.active_parses.fetch_sub(1, Ordering::AcqRel);
                     break;
                 }
             }
