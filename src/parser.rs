@@ -10,12 +10,12 @@ use haste::fxhash;
 use haste::parser::{Context, Parser, Visitor};
 use haste::valveprotos::common::{
     CDemoClassInfo, CDemoFileInfo, CDemoSendTables, CMsgSource1LegacyGameEvent,
-    CMsgSource1LegacyGameEventList, CUserMessageSayText2, CnetMsgTick,
+    CMsgSource1LegacyGameEventList, CnetMsgTick,
     CsvcMsgFlattenedSerializer, CsvcMsgServerInfo, EBaseGameEvents, EBaseUserMessages,
     EDemoCommands, NetMessages, SvcMessages,
 };
 use haste::valveprotos::dota2::{
-    CMsgDotaCombatLogEntry, CdotaUserMsgChatEvent, CdotaUserMsgChatMessage, CdotaUserMsgChatWheel,
+    CMsgDotaCombatLogEntry, CdotaUserMsgChatEvent, CdotaUserMsgChatWheel,
     CdotaUserMsgLocationPing, CdotaUserMsgSpectatorPlayerUnitOrders, DotaChatMessage,
     DotaCombatlogTypes, EDotaUserMessages,
 };
@@ -79,6 +79,30 @@ const K_GR_ACTIVE_TEAM: u64 = fkey_from_path(&["m_pGameRules", "m_iActiveTeam"])
 
 // Packet type IDs as u32 constants for O(1) match dispatch.
 const PKT_NET_TICK: u32 = NetMessages::NetTick as u32;
+
+// Lossy protobuf decoders for user-supplied chat strings: Java protobuf
+// replaces invalid UTF-8 bytes with U+FFFD, whereas prost::string rejects
+// the entire message when a player's display name or chat text is truncated
+// mid-character.
+#[derive(prost::Message)]
+struct SayText2Lossy {
+    #[prost(int32, optional, tag = "1")]
+    entityindex: Option<i32>,
+    #[prost(bytes = "vec", optional, tag = "4")]
+    param1: Option<Vec<u8>>,
+    #[prost(bytes = "vec", optional, tag = "5")]
+    param2: Option<Vec<u8>>,
+}
+
+#[derive(prost::Message)]
+struct ChatMessageLossy {
+    #[prost(int32, optional, tag = "1")]
+    source_player_id: Option<i32>,
+    #[prost(uint32, optional, tag = "2")]
+    channel_type: Option<u32>,
+    #[prost(bytes = "vec", optional, tag = "3")]
+    message_text: Option<Vec<u8>>,
+}
 const PKT_SVC_SERVER_INFO: u32 = SvcMessages::SvcServerInfo as u32;
 const PKT_GE_LIST: u32 = EBaseGameEvents::GeSource1LegacyGameEventList as u32;
 const PKT_GE_EVENT: u32 = EBaseGameEvents::GeSource1LegacyGameEvent as u32;
@@ -1712,7 +1736,7 @@ impl Visitor for &mut OpenDotaVisitor {
                 }
             }
             PKT_DOTA_CHAT_MESSAGE => {
-                if let Ok(event) = CdotaUserMsgChatMessage::decode(data) {
+                if let Ok(event) = ChatMessageLossy::decode(data) {
                     let mut entry = Entry::new(self.game_time);
                     let ch = event.channel_type.unwrap_or(0);
                     entry.r#type = Some(if ch == 11 {
@@ -1721,7 +1745,12 @@ impl Visitor for &mut OpenDotaVisitor {
                         ch.to_string()
                     });
                     entry.slot = Some(event.source_player_id.unwrap_or(-1));
-                    entry.key = Some(event.message_text.unwrap_or_default());
+                    entry.key = Some(
+                        event
+                            .message_text
+                            .map(|b| String::from_utf8_lossy(&b).into_owned())
+                            .unwrap_or_default(),
+                    );
                     self.emit(entry)?;
                 }
             }
@@ -1735,11 +1764,19 @@ impl Visitor for &mut OpenDotaVisitor {
                 }
             }
             PKT_UM_SAY_TEXT2 => {
-                if let Ok(msg) = CUserMessageSayText2::decode(data) {
+                if let Ok(msg) = SayText2Lossy::decode(data) {
                     let mut entry = Entry::new(self.game_time);
                     entry.r#type = Some("chat".into());
-                    entry.unit = Some(msg.param1.unwrap_or_default());
-                    entry.key = Some(msg.param2.unwrap_or_default());
+                    entry.unit = Some(
+                        msg.param1
+                            .map(|b| String::from_utf8_lossy(&b).into_owned())
+                            .unwrap_or_default(),
+                    );
+                    entry.key = Some(
+                        msg.param2
+                            .map(|b| String::from_utf8_lossy(&b).into_owned())
+                            .unwrap_or_default(),
+                    );
                     let ent_idx = msg.entityindex.unwrap_or(-1);
                     if let Some(ent) = ctx.entities().and_then(|e| e.get(&ent_idx)) {
                         entry.slot = self.get_player_slot(ent);
