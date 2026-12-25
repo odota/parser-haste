@@ -9,9 +9,10 @@ use haste::entities::{DeltaHeader, Entity, ehandle_to_index, fkey_from_path, is_
 use haste::fxhash;
 use haste::parser::{Context, Parser, Visitor};
 use haste::valveprotos::common::{
-    CDemoClassInfo, CDemoFileInfo, CDemoSendTables, CUserMessageSayText2, CnetMsgTick,
-    CsvcMsgFlattenedSerializer, CsvcMsgServerInfo, EBaseUserMessages, EDemoCommands, NetMessages,
-    SvcMessages,
+    CDemoClassInfo, CDemoFileInfo, CDemoSendTables, CMsgSource1LegacyGameEvent,
+    CMsgSource1LegacyGameEventList, CUserMessageSayText2, CnetMsgTick,
+    CsvcMsgFlattenedSerializer, CsvcMsgServerInfo, EBaseGameEvents, EBaseUserMessages,
+    EDemoCommands, NetMessages, SvcMessages,
 };
 use haste::valveprotos::dota2::{
     CMsgDotaCombatLogEntry, CdotaUserMsgChatEvent, CdotaUserMsgChatMessage, CdotaUserMsgChatWheel,
@@ -79,6 +80,8 @@ const K_GR_ACTIVE_TEAM: u64 = fkey_from_path(&["m_pGameRules", "m_iActiveTeam"])
 // Packet type IDs as u32 constants for O(1) match dispatch.
 const PKT_NET_TICK: u32 = NetMessages::NetTick as u32;
 const PKT_SVC_SERVER_INFO: u32 = SvcMessages::SvcServerInfo as u32;
+const PKT_GE_LIST: u32 = EBaseGameEvents::GeSource1LegacyGameEventList as u32;
+const PKT_GE_EVENT: u32 = EBaseGameEvents::GeSource1LegacyGameEvent as u32;
 const PKT_UM_SAY_TEXT2: u32 = EBaseUserMessages::UmSayText2 as u32;
 const PKT_DOTA_COMBAT_LOG: u32 = EDotaUserMessages::DotaUmCombatLogDataHltv as u32;
 const PKT_DOTA_UNIT_ORDERS: u32 = EDotaUserMessages::DotaUmSpectatorPlayerUnitOrders as u32;
@@ -145,7 +148,7 @@ fn make_key_pair(prefix: &[&str], idx: usize, suffix: Option<&str>) -> KeyPair {
 fn hash_send_node_and_var(base: Option<u64>, send_node: &str, var_name: &str) -> u64 {
     let mut acc = base;
     for part in send_node.split('.') {
-        if part.is_empty() {
+        if part.is_empty() || part == "(root)" {
             continue;
         }
         let h = fxhash::hash_bytes(part.as_bytes());
@@ -422,6 +425,59 @@ impl Default for PropKeys {
     }
 }
 
+#[derive(Default)]
+struct LegacyCombatLogIndices {
+    event_id: i32,
+    type_idx: Option<usize>,
+    source_name_idx: Option<usize>,
+    target_name_idx: Option<usize>,
+    attacker_name_idx: Option<usize>,
+    inflictor_name_idx: Option<usize>,
+    attacker_illusion_idx: Option<usize>,
+    target_illusion_idx: Option<usize>,
+    value_idx: Option<usize>,
+    health_idx: Option<usize>,
+    timestamp_idx: Option<usize>,
+    target_source_name_idx: Option<usize>,
+    attacker_hero_idx: Option<usize>,
+    target_hero_idx: Option<usize>,
+    ability_level_idx: Option<usize>,
+    gold_reason_idx: Option<usize>,
+    xp_reason_idx: Option<usize>,
+}
+
+fn ge_key_i32(
+    keys: &[haste::valveprotos::common::c_msg_source1_legacy_game_event::KeyT],
+    idx: Option<usize>,
+) -> Option<i32> {
+    let k = keys.get(idx?)?;
+    k.val_long
+        .or(k.val_short)
+        .or(k.val_byte)
+        .or_else(|| k.val_uint64.map(|v| v as i32))
+}
+
+fn ge_key_u32(
+    keys: &[haste::valveprotos::common::c_msg_source1_legacy_game_event::KeyT],
+    idx: Option<usize>,
+) -> Option<u32> {
+    ge_key_i32(keys, idx).map(|v| v as u32)
+}
+
+fn ge_key_f32(
+    keys: &[haste::valveprotos::common::c_msg_source1_legacy_game_event::KeyT],
+    idx: Option<usize>,
+) -> Option<f32> {
+    keys.get(idx?)?.val_float
+}
+
+fn ge_key_bool(
+    keys: &[haste::valveprotos::common::c_msg_source1_legacy_game_event::KeyT],
+    idx: Option<usize>,
+) -> Option<bool> {
+    keys.get(idx?)?.val_bool
+}
+
 struct OpenDotaVisitor {
     props: PropKeys,
     opts: ParseOptions,
@@ -431,6 +487,7 @@ struct OpenDotaVisitor {
     combat_log: CombatLogAnnotations,
     wards: WardTracker,
     pending_combat_log: Vec<CMsgDotaCombatLogEntry>,
+    legacy_cl: Option<LegacyCombatLogIndices>,
     send_tables_resolved: bool,
 
     // Map from fxhash(network_name) -> network_name populated once from CDemoClassInfo.
@@ -506,6 +563,7 @@ impl OpenDotaVisitor {
             combat_log: CombatLogAnnotations::default(),
             wards: WardTracker::default(),
             pending_combat_log: Vec::with_capacity(64),
+            legacy_cl: None,
             send_tables_resolved: false,
             class_names: HashMap::with_capacity(1024),
             item_classes: HashMap::with_capacity(256),
@@ -1539,6 +1597,69 @@ impl Visitor for &mut OpenDotaVisitor {
                         let b = parse_game_build(dir);
                         if b > 0 {
                             self.game_build = b;
+                        }
+                    }
+                }
+            }
+            PKT_GE_LIST => {
+                if let Ok(list) = CMsgSource1LegacyGameEventList::decode(data) {
+                    for desc in list.descriptors {
+                        if desc.name.as_deref() == Some("dota_combatlog") {
+                            let mut idx = LegacyCombatLogIndices {
+                                event_id: desc.eventid.unwrap_or(-1),
+                                ..Default::default()
+                            };
+                            for (i, k) in desc.keys.iter().enumerate() {
+                                match k.name.as_deref().unwrap_or("") {
+                                    "type" => idx.type_idx = Some(i),
+                                    "sourcename" => idx.source_name_idx = Some(i),
+                                    "targetname" => idx.target_name_idx = Some(i),
+                                    "attackername" => idx.attacker_name_idx = Some(i),
+                                    "inflictorname" => idx.inflictor_name_idx = Some(i),
+                                    "attackerillusion" => idx.attacker_illusion_idx = Some(i),
+                                    "targetillusion" => idx.target_illusion_idx = Some(i),
+                                    "value" => idx.value_idx = Some(i),
+                                    "health" => idx.health_idx = Some(i),
+                                    "timestamp" => idx.timestamp_idx = Some(i),
+                                    "targetsourcename" => idx.target_source_name_idx = Some(i),
+                                    "attackerhero" => idx.attacker_hero_idx = Some(i),
+                                    "targethero" => idx.target_hero_idx = Some(i),
+                                    "ability_level" => idx.ability_level_idx = Some(i),
+                                    "gold_reason" => idx.gold_reason_idx = Some(i),
+                                    "xp_reason" => idx.xp_reason_idx = Some(i),
+                                    _ => {}
+                                }
+                            }
+                            self.legacy_cl = Some(idx);
+                            break;
+                        }
+                    }
+                }
+            }
+            PKT_GE_EVENT => {
+                if let Some(ref lcl) = self.legacy_cl {
+                    if let Ok(ev) = CMsgSource1LegacyGameEvent::decode(data) {
+                        if ev.eventid == Some(lcl.event_id) {
+                            let cle = CMsgDotaCombatLogEntry {
+                                r#type: ge_key_i32(&ev.keys, lcl.type_idx),
+                                damage_source_name: ge_key_u32(&ev.keys, lcl.source_name_idx),
+                                target_name: ge_key_u32(&ev.keys, lcl.target_name_idx),
+                                attacker_name: ge_key_u32(&ev.keys, lcl.attacker_name_idx),
+                                inflictor_name: ge_key_u32(&ev.keys, lcl.inflictor_name_idx),
+                                is_attacker_illusion: ge_key_bool(&ev.keys, lcl.attacker_illusion_idx),
+                                is_target_illusion: ge_key_bool(&ev.keys, lcl.target_illusion_idx),
+                                value: ge_key_u32(&ev.keys, lcl.value_idx),
+                                health: ge_key_i32(&ev.keys, lcl.health_idx),
+                                timestamp: ge_key_f32(&ev.keys, lcl.timestamp_idx),
+                                target_source_name: ge_key_u32(&ev.keys, lcl.target_source_name_idx),
+                                is_attacker_hero: ge_key_bool(&ev.keys, lcl.attacker_hero_idx),
+                                is_target_hero: ge_key_bool(&ev.keys, lcl.target_hero_idx),
+                                ability_level: ge_key_u32(&ev.keys, lcl.ability_level_idx),
+                                gold_reason: ge_key_u32(&ev.keys, lcl.gold_reason_idx),
+                                xp_reason: ge_key_u32(&ev.keys, lcl.xp_reason_idx),
+                                ..Default::default()
+                            };
+                            self.pending_combat_log.push(cle);
                         }
                     }
                 }
