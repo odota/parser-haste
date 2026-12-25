@@ -97,8 +97,8 @@ fn resolve_workers() -> usize {
         }
     }
     std::thread::available_parallelism()
-        .map(|n| n.get() * 3)
-        .unwrap_or(6)
+        .map(|n| n.get() * 6)
+        .unwrap_or(12)
         .max(2)
 }
 

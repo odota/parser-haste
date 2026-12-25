@@ -45,4 +45,4 @@ Advertised host precedence:
 2. `EXTERNAL` — fetches external IP via `GET http://$SERVICE_REGISTRY_HOST/ip`.
 3. Local host IP otherwise.
 
-Worker concurrency defaults to `available_parallelism * 3` (minimum 2) and can be overridden with `MAX_THREADS` or `MAX_PARSES`. Excess parse requests fail fast with HTTP `503`, while `/healthz` and `/stats` are handled off the parse pool so they remain responsive under load.
+Worker concurrency defaults to `available_parallelism * 6` (minimum 2) and can be overridden with `MAX_THREADS` or `MAX_PARSES`. Excess parse requests fail fast with HTTP `503`, while `/healthz` and `/stats` are handled off the parse pool so they remain responsive under load.
