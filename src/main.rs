@@ -241,11 +241,24 @@ fn connect_with_timeout(addr: &str, timeout: Duration) -> io::Result<TcpStream> 
     }))
 }
 
+type NetErrSlot = Arc<Mutex<Option<(io::ErrorKind, String)>>>;
+
+fn record_net_err(slot: &Option<NetErrSlot>, kind: io::ErrorKind, msg: String) {
+    if let Some(s) = slot {
+        if let Ok(mut g) = s.lock() {
+            if g.is_none() {
+                *g = Some((kind, msg));
+            }
+        }
+    }
+}
+
 struct ChunkedReader<R> {
     inner: R,
     remaining: usize,
     done: bool,
     need_crlf: bool,
+    net_err: Option<NetErrSlot>,
 }
 
 impl<R: BufRead> ChunkedReader<R> {
@@ -255,6 +268,17 @@ impl<R: BufRead> ChunkedReader<R> {
             remaining: 0,
             done: false,
             need_crlf: false,
+            net_err: None,
+        }
+    }
+
+    fn with_net_err(inner: R, net_err: NetErrSlot) -> Self {
+        Self {
+            inner,
+            remaining: 0,
+            done: false,
+            need_crlf: false,
+            net_err: Some(net_err),
         }
     }
 }
@@ -267,21 +291,30 @@ impl<R: BufRead> Read for ChunkedReader<R> {
         while self.remaining == 0 {
             if self.need_crlf {
                 let mut crlf = String::new();
-                self.inner.read_line(&mut crlf)?;
+                let n = self.inner.read_line(&mut crlf).inspect_err(|e| {
+                    record_net_err(&self.net_err, e.kind(), format!("chunked trailer read: {e}"));
+                })?;
+                if n == 0 {
+                    let msg = "truncated chunked HTTP response: EOF before chunk CRLF".to_string();
+                    record_net_err(&self.net_err, io::ErrorKind::UnexpectedEof, msg.clone());
+                    return Err(io::Error::new(io::ErrorKind::UnexpectedEof, msg));
+                }
                 self.need_crlf = false;
             }
             let mut size_line = String::new();
-            let n = self.inner.read_line(&mut size_line)?;
+            let n = self.inner.read_line(&mut size_line).inspect_err(|e| {
+                record_net_err(&self.net_err, e.kind(), format!("chunked header read: {e}"));
+            })?;
             if n == 0 {
-                self.done = true;
-                return Ok(0);
+                let msg = "truncated chunked HTTP response: missing terminating 0 chunk".to_string();
+                record_net_err(&self.net_err, io::ErrorKind::UnexpectedEof, msg.clone());
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, msg));
             }
             let hex = size_line.split(';').next().unwrap_or("").trim();
             let size = usize::from_str_radix(hex, 16).map_err(|e| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("invalid chunk size '{hex}': {e}"),
-                )
+                let msg = format!("invalid chunk size '{hex}': {e}");
+                record_net_err(&self.net_err, io::ErrorKind::InvalidData, msg.clone());
+                io::Error::new(io::ErrorKind::InvalidData, msg)
             })?;
             if size == 0 {
                 self.done = true;
@@ -291,12 +324,13 @@ impl<R: BufRead> Read for ChunkedReader<R> {
         }
 
         let to_read = buf.len().min(self.remaining);
-        let n = self.inner.read(&mut buf[..to_read])?;
+        let n = self.inner.read(&mut buf[..to_read]).inspect_err(|e| {
+            record_net_err(&self.net_err, e.kind(), format!("chunked body read: {e}"));
+        })?;
         if n == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "unexpected EOF in chunked body",
-            ));
+            let msg = "truncated chunked HTTP response: unexpected EOF in chunk body".to_string();
+            record_net_err(&self.net_err, io::ErrorKind::UnexpectedEof, msg.clone());
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, msg));
         }
         self.remaining -= n;
         if self.remaining == 0 {
@@ -306,24 +340,64 @@ impl<R: BufRead> Read for ChunkedReader<R> {
     }
 }
 
+struct ExactLengthReader<R> {
+    inner: R,
+    expected: u64,
+    received: u64,
+    net_err: NetErrSlot,
+}
+
+impl<R: Read> Read for ExactLengthReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let remaining = self.expected.saturating_sub(self.received);
+        if remaining == 0 || buf.is_empty() {
+            return Ok(0);
+        }
+        let to_read = (buf.len() as u64).min(remaining) as usize;
+        let n = self.inner.read(&mut buf[..to_read]).inspect_err(|e| {
+            record_net_err(&Some(Arc::clone(&self.net_err)), e.kind(), format!("HTTP body read: {e}"));
+        })?;
+        if n == 0 {
+            let msg = format!(
+                "truncated HTTP response: expected {} bytes, got {}",
+                self.expected, self.received
+            );
+            record_net_err(
+                &Some(Arc::clone(&self.net_err)),
+                io::ErrorKind::UnexpectedEof,
+                msg.clone(),
+            );
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, msg));
+        }
+        self.received += n as u64;
+        Ok(n)
+    }
+}
+
 struct DeadlineReader<R> {
     inner: R,
     deadline: Instant,
+    net_err: NetErrSlot,
 }
 
 impl<R: Read> Read for DeadlineReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if Instant::now() >= self.deadline {
-            return Err(io::Error::new(
+            let msg = "download exceeded total timeout".to_string();
+            record_net_err(
+                &Some(Arc::clone(&self.net_err)),
                 io::ErrorKind::TimedOut,
-                "download exceeded total timeout",
-            ));
+                msg.clone(),
+            );
+            return Err(io::Error::new(io::ErrorKind::TimedOut, msg));
         }
-        self.inner.read(buf)
+        self.inner.read(buf).inspect_err(|e| {
+            record_net_err(&Some(Arc::clone(&self.net_err)), e.kind(), format!("HTTP stream read: {e}"));
+        })
     }
 }
 
-fn http_get_replay(url: &str) -> Result<Box<dyn Read + Send>> {
+fn http_get_replay(url: &str) -> Result<(Box<dyn Read + Send>, NetErrSlot)> {
     let (host_port, connect_addr, path) = split_http_url(url)?;
     let deadline = Instant::now() + DOWNLOAD_TIMEOUT;
     let mut stream = connect_with_timeout(&connect_addr, CONNECT_TIMEOUT)?;
@@ -367,22 +441,32 @@ fn http_get_replay(url: &str) -> Result<Box<dyn Read + Send>> {
         }
     }
 
-    if is_chunked {
-        Ok(Box::new(DeadlineReader {
-            inner: ChunkedReader::new(reader),
+    let net_err: NetErrSlot = Arc::new(Mutex::new(None));
+    let body: Box<dyn Read + Send> = if is_chunked {
+        Box::new(DeadlineReader {
+            inner: ChunkedReader::with_net_err(reader, Arc::clone(&net_err)),
             deadline,
-        }))
+            net_err: Arc::clone(&net_err),
+        })
     } else if let Some(len) = content_length {
-        Ok(Box::new(DeadlineReader {
-            inner: reader.take(len),
+        Box::new(DeadlineReader {
+            inner: ExactLengthReader {
+                inner: reader,
+                expected: len,
+                received: 0,
+                net_err: Arc::clone(&net_err),
+            },
             deadline,
-        }))
+            net_err: Arc::clone(&net_err),
+        })
     } else {
-        Ok(Box::new(DeadlineReader {
+        Box::new(DeadlineReader {
             inner: reader,
             deadline,
-        }))
-    }
+            net_err: Arc::clone(&net_err),
+        })
+    };
+    Ok((body, net_err))
 }
 
 fn http_request_simple(method: &str, url: &str) -> Result<String> {
@@ -585,6 +669,10 @@ fn is_corrupted_replay_error(err: &anyhow::Error) -> bool {
     if is_transient_io_error(err) {
         return false;
     }
+    let msg = format!("{err:#}").to_ascii_lowercase();
+    if msg.contains("parser panicked:") {
+        return false;
+    }
     for cause in err.chain() {
         if let Some(io_err) = cause.downcast_ref::<io::Error>() {
             if matches!(
@@ -595,7 +683,6 @@ fn is_corrupted_replay_error(err: &anyhow::Error) -> bool {
             }
         }
     }
-    let msg = format!("{err:#}").to_ascii_lowercase();
     msg.contains("corrupt")
         || msg.contains("no epilogue")
         || msg.contains("incomplete frame")
@@ -965,13 +1052,13 @@ fn handle_parse_request(mut req: tiny_http::Request, stats: &ServerStats) {
                 );
                 return;
             }
-            let reader = match http_get_replay(&replay_url) {
+            let (reader, net_err) = match http_get_replay(&replay_url) {
                 Ok(r) => r,
                 Err(e) => {
                     if is_download_timeout(&e) {
                         stats.download_timeouts.fetch_add(1, Ordering::Relaxed);
                     }
-                    eprintln!("fetch replay_url failed ({replay_url}): {e:#}");
+                    eprintln!("download failed ({replay_url}): {e:#}");
                     let _ = req.respond(
                         Response::from_string(format!("fetch replay_url failed: {e}"))
                             .with_status_code(StatusCode(500)),
@@ -1000,10 +1087,22 @@ fn handle_parse_request(mut req: tiny_http::Request, stats: &ServerStats) {
                     );
                 }
                 Err(e) => {
-                    if is_download_timeout(&e) {
-                        stats.download_timeouts.fetch_add(1, Ordering::Relaxed);
+                    let recorded_net = net_err.lock().ok().and_then(|g| g.clone());
+                    if let Some((kind, net_msg)) = recorded_net {
+                        if kind == io::ErrorKind::TimedOut || is_download_timeout(&e) {
+                            stats.download_timeouts.fetch_add(1, Ordering::Relaxed);
+                        }
+                        eprintln!("download failed mid-stream ({replay_url}): {net_msg}");
+                        let _ = req.respond(
+                            Response::from_string(format!("download failed: {net_msg}"))
+                                .with_status_code(StatusCode(500)),
+                        );
+                    } else {
+                        if is_download_timeout(&e) {
+                            stats.download_timeouts.fetch_add(1, Ordering::Relaxed);
+                        }
+                        respond_parse_error(req, &replay_url, &e);
                     }
-                    respond_parse_error(req, &replay_url, &e);
                 }
             }
         }
