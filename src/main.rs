@@ -478,6 +478,7 @@ fn is_corrupted_replay_error(err: &anyhow::Error) -> bool {
         || msg.contains("incomplete frame")
         || msg.contains("malformed")
         || msg.contains("invalid magic")
+        || msg.contains("invalid demo")
         || msg.contains("invalid header")
         || msg.contains("invalid data")
         || msg.contains("crc")
