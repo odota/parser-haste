@@ -9,15 +9,17 @@ mod wards;
 use std::collections::VecDeque;
 use std::env;
 use std::fs::File;
-use std::io::{self, BufRead, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs, UdpSocket};
+use std::io::{self, Read, Write};
+use std::net::UdpSocket;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::{Arc, Mutex, RwLock, mpsc};
+use std::sync::{Arc, LazyLock, Mutex, RwLock, mpsc};
 use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 use tiny_http::{Header, Method, Response, Server, StatusCode};
+use ureq::Agent;
+use ureq::config::IpFamily;
 
 use crate::parser::{ParseOptions, parse_reader};
 
@@ -203,327 +205,115 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-fn split_http_url(url: &str) -> Result<(&str, String, &str)> {
-    let rest = url
-        .strip_prefix("http://")
-        .ok_or_else(|| anyhow::anyhow!("only http:// URLs are supported"))?;
-    let (host_port, path) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], &rest[idx..]),
-        None => (rest, "/"),
-    };
-    let connect_addr = if host_port.contains(':') {
-        host_port.to_string()
-    } else {
-        format!("{host_port}:80")
-    };
-    Ok((host_port, connect_addr, path))
-}
-
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(180);
 
-fn connect_with_timeout(addr: &str, timeout: Duration) -> io::Result<TcpStream> {
-    let mut addrs: Vec<_> = addr.to_socket_addrs()?.collect();
-    // Prefer IPv4 addresses so dual-stack hosts query /ip over IPv4 and register their IPv4 address.
-    addrs.sort_by_key(|a| !a.is_ipv4());
-    let mut last_err = None;
-    for sock_addr in addrs {
-        match TcpStream::connect_timeout(&sock_addr, timeout) {
-            Ok(stream) => return Ok(stream),
-            Err(e) => last_err = Some(e),
-        }
-    }
-    Err(last_err.unwrap_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::AddrNotAvailable,
-            format!("could not resolve {addr}"),
-        )
-    }))
-}
+static REPLAY_AGENT: LazyLock<Agent> = LazyLock::new(|| {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    Agent::config_builder()
+        .timeout_connect(Some(CONNECT_TIMEOUT))
+        .timeout_recv_response(Some(REQUEST_TIMEOUT))
+        .timeout_per_read(Some(Duration::from_secs(60)))
+        .timeout_global(Some(DOWNLOAD_TIMEOUT))
+        .max_redirects(5)
+        .user_agent("odota-parser-haste/0.1")
+        .build()
+        .into()
+});
+
+static REGISTRY_AGENT: LazyLock<Agent> = LazyLock::new(|| {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    Agent::config_builder()
+        // Force IPv4 so dual-stack hosts query /ip over IPv4 and register their IPv4 address.
+        .ip_family(IpFamily::Ipv4Only)
+        .timeout_connect(Some(CONNECT_TIMEOUT))
+        .timeout_global(Some(REQUEST_TIMEOUT))
+        .max_redirects(5)
+        .user_agent("odota-parser-haste/0.1")
+        .build()
+        .into()
+});
 
 type NetErrSlot = Arc<Mutex<Option<(io::ErrorKind, String)>>>;
 
-fn record_net_err(slot: &Option<NetErrSlot>, kind: io::ErrorKind, msg: String) {
-    if let Some(s) = slot {
-        if let Ok(mut g) = s.lock() {
-            if g.is_none() {
-                *g = Some((kind, msg));
-            }
+fn record_net_err(slot: &NetErrSlot, kind: io::ErrorKind, msg: String) {
+    if let Ok(mut g) = slot.lock() {
+        if g.is_none() {
+            *g = Some((kind, msg));
         }
     }
 }
 
-struct ChunkedReader<R> {
+struct NetTrackedReader<R> {
     inner: R,
-    remaining: usize,
-    done: bool,
-    need_crlf: bool,
-    net_err: Option<NetErrSlot>,
-}
-
-impl<R: BufRead> ChunkedReader<R> {
-    fn new(inner: R) -> Self {
-        Self {
-            inner,
-            remaining: 0,
-            done: false,
-            need_crlf: false,
-            net_err: None,
-        }
-    }
-
-    fn with_net_err(inner: R, net_err: NetErrSlot) -> Self {
-        Self {
-            inner,
-            remaining: 0,
-            done: false,
-            need_crlf: false,
-            net_err: Some(net_err),
-        }
-    }
-}
-
-impl<R: BufRead> Read for ChunkedReader<R> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if self.done || buf.is_empty() {
-            return Ok(0);
-        }
-        while self.remaining == 0 {
-            if self.need_crlf {
-                let mut crlf = String::new();
-                let n = self.inner.read_line(&mut crlf).inspect_err(|e| {
-                    record_net_err(&self.net_err, e.kind(), format!("chunked trailer read: {e}"));
-                })?;
-                if n == 0 {
-                    let msg = "truncated chunked HTTP response: EOF before chunk CRLF".to_string();
-                    record_net_err(&self.net_err, io::ErrorKind::UnexpectedEof, msg.clone());
-                    return Err(io::Error::new(io::ErrorKind::UnexpectedEof, msg));
-                }
-                self.need_crlf = false;
-            }
-            let mut size_line = String::new();
-            let n = self.inner.read_line(&mut size_line).inspect_err(|e| {
-                record_net_err(&self.net_err, e.kind(), format!("chunked header read: {e}"));
-            })?;
-            if n == 0 {
-                let msg = "truncated chunked HTTP response: missing terminating 0 chunk".to_string();
-                record_net_err(&self.net_err, io::ErrorKind::UnexpectedEof, msg.clone());
-                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, msg));
-            }
-            let hex = size_line.split(';').next().unwrap_or("").trim();
-            let size = usize::from_str_radix(hex, 16).map_err(|e| {
-                let msg = format!("invalid chunk size '{hex}': {e}");
-                record_net_err(&self.net_err, io::ErrorKind::InvalidData, msg.clone());
-                io::Error::new(io::ErrorKind::InvalidData, msg)
-            })?;
-            if size == 0 {
-                self.done = true;
-                return Ok(0);
-            }
-            self.remaining = size;
-        }
-
-        let to_read = buf.len().min(self.remaining);
-        let n = self.inner.read(&mut buf[..to_read]).inspect_err(|e| {
-            record_net_err(&self.net_err, e.kind(), format!("chunked body read: {e}"));
-        })?;
-        if n == 0 {
-            let msg = "truncated chunked HTTP response: unexpected EOF in chunk body".to_string();
-            record_net_err(&self.net_err, io::ErrorKind::UnexpectedEof, msg.clone());
-            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, msg));
-        }
-        self.remaining -= n;
-        if self.remaining == 0 {
-            self.need_crlf = true;
-        }
-        Ok(n)
-    }
-}
-
-struct ExactLengthReader<R> {
-    inner: R,
-    expected: u64,
+    expected_len: Option<u64>,
     received: u64,
-    net_err: NetErrSlot,
-}
-
-impl<R: Read> Read for ExactLengthReader<R> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let remaining = self.expected.saturating_sub(self.received);
-        if remaining == 0 || buf.is_empty() {
-            return Ok(0);
-        }
-        let to_read = (buf.len() as u64).min(remaining) as usize;
-        let n = self.inner.read(&mut buf[..to_read]).inspect_err(|e| {
-            record_net_err(&Some(Arc::clone(&self.net_err)), e.kind(), format!("HTTP body read: {e}"));
-        })?;
-        if n == 0 {
-            let msg = format!(
-                "truncated HTTP response: expected {} bytes, got {}",
-                self.expected, self.received
-            );
-            record_net_err(
-                &Some(Arc::clone(&self.net_err)),
-                io::ErrorKind::UnexpectedEof,
-                msg.clone(),
-            );
-            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, msg));
-        }
-        self.received += n as u64;
-        Ok(n)
-    }
-}
-
-struct DeadlineReader<R> {
-    inner: R,
     deadline: Instant,
     net_err: NetErrSlot,
 }
 
-impl<R: Read> Read for DeadlineReader<R> {
+impl<R: Read> Read for NetTrackedReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if Instant::now() >= self.deadline {
             let msg = "download exceeded total timeout".to_string();
-            record_net_err(
-                &Some(Arc::clone(&self.net_err)),
-                io::ErrorKind::TimedOut,
-                msg.clone(),
-            );
+            record_net_err(&self.net_err, io::ErrorKind::TimedOut, msg.clone());
             return Err(io::Error::new(io::ErrorKind::TimedOut, msg));
         }
-        self.inner.read(buf).inspect_err(|e| {
-            record_net_err(&Some(Arc::clone(&self.net_err)), e.kind(), format!("HTTP stream read: {e}"));
-        })
+        let n = self.inner.read(buf).inspect_err(|e| {
+            record_net_err(&self.net_err, e.kind(), format!("HTTP stream read: {e}"));
+        })?;
+        if n == 0 {
+            if let Some(expected) = self.expected_len {
+                if self.received < expected {
+                    let msg = format!(
+                        "truncated HTTP response: expected {expected} bytes, got {}",
+                        self.received
+                    );
+                    record_net_err(&self.net_err, io::ErrorKind::UnexpectedEof, msg.clone());
+                    return Err(io::Error::new(io::ErrorKind::UnexpectedEof, msg));
+                }
+            }
+        } else {
+            self.received += n as u64;
+        }
+        Ok(n)
     }
 }
 
 fn http_get_replay(url: &str) -> Result<(Box<dyn Read + Send>, NetErrSlot)> {
-    let (host_port, connect_addr, path) = split_http_url(url)?;
     let deadline = Instant::now() + DOWNLOAD_TIMEOUT;
-    let mut stream = connect_with_timeout(&connect_addr, CONNECT_TIMEOUT)?;
-    stream.set_read_timeout(Some(Duration::from_secs(60)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(30)))?;
-
-    let req = format!(
-        "GET {path} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\nUser-Agent: odota-parser-haste/0.1\r\n\r\n"
-    );
-    stream.write_all(req.as_bytes())?;
-    stream.flush()?;
-
-    let mut reader = io::BufReader::with_capacity(256 * 1024, stream);
-    let mut status_line = String::new();
-    reader.read_line(&mut status_line)?;
-    let status_code: u16 = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
-    if status_code != 200 {
-        bail!("upstream HTTP status {status_code} ({})", status_line.trim());
-    }
-
-    let mut content_length: Option<u64> = None;
-    let mut is_chunked = false;
-    loop {
-        let mut line = String::new();
-        let n = reader.read_line(&mut line)?;
-        if n == 0 || line == "\r\n" || line == "\n" {
-            break;
-        }
-        if let Some((k, v)) = line.split_once(':') {
-            if k.eq_ignore_ascii_case("content-length") {
-                content_length = v.trim().parse().ok();
-            } else if k.eq_ignore_ascii_case("transfer-encoding")
-                && v.to_ascii_lowercase().contains("chunked")
-            {
-                is_chunked = true;
-            }
-        }
-    }
-
+    let resp = REPLAY_AGENT
+        .get(url)
+        .call()
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let expected_len = resp
+        .headers()
+        .get("content-length")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok());
     let net_err: NetErrSlot = Arc::new(Mutex::new(None));
-    let body: Box<dyn Read + Send> = if is_chunked {
-        Box::new(DeadlineReader {
-            inner: ChunkedReader::with_net_err(reader, Arc::clone(&net_err)),
-            deadline,
-            net_err: Arc::clone(&net_err),
-        })
-    } else if let Some(len) = content_length {
-        Box::new(DeadlineReader {
-            inner: ExactLengthReader {
-                inner: reader,
-                expected: len,
-                received: 0,
-                net_err: Arc::clone(&net_err),
-            },
-            deadline,
-            net_err: Arc::clone(&net_err),
-        })
-    } else {
-        Box::new(DeadlineReader {
-            inner: reader,
-            deadline,
-            net_err: Arc::clone(&net_err),
-        })
+    let reader = NetTrackedReader {
+        inner: resp.into_body().into_reader(),
+        expected_len,
+        received: 0,
+        deadline,
+        net_err: Arc::clone(&net_err),
     };
-    Ok((body, net_err))
+    Ok((Box::new(reader), net_err))
 }
 
 fn http_request_simple(method: &str, url: &str) -> Result<String> {
-    let (host_port, connect_addr, path) = split_http_url(url)?;
-    let mut stream = connect_with_timeout(&connect_addr, CONNECT_TIMEOUT)?;
-    stream.set_read_timeout(Some(Duration::from_secs(30)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(15)))?;
-
-    let req = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {host_port}\r\nContent-Length: 0\r\nConnection: close\r\nUser-Agent: odota-parser-haste/0.1\r\n\r\n"
-    );
-    stream.write_all(req.as_bytes())?;
-    stream.flush()?;
-
-    let mut reader = io::BufReader::new(stream);
-    let mut status_line = String::new();
-    reader.read_line(&mut status_line)?;
-    let status_code: u16 = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
-
-    let mut content_length: Option<u64> = None;
-    let mut is_chunked = false;
-    loop {
-        let mut line = String::new();
-        let n = reader.read_line(&mut line)?;
-        if n == 0 || line == "\r\n" || line == "\n" {
-            break;
-        }
-        if let Some((k, v)) = line.split_once(':') {
-            if k.eq_ignore_ascii_case("content-length") {
-                content_length = v.trim().parse().ok();
-            } else if k.eq_ignore_ascii_case("transfer-encoding")
-                && v.to_ascii_lowercase().contains("chunked")
-            {
-                is_chunked = true;
-            }
-        }
+    let mut resp = match method {
+        "GET" => REGISTRY_AGENT.get(url).call(),
+        "POST" => REGISTRY_AGENT.post(url).send_empty(),
+        other => bail!("unsupported HTTP method {other}"),
     }
-
-    let mut body = String::new();
-    if is_chunked {
-        ChunkedReader::new(reader).read_to_string(&mut body)?;
-    } else if let Some(len) = content_length {
-        reader.take(len).read_to_string(&mut body)?;
-    } else {
-        reader.read_to_string(&mut body)?;
-    }
-
-    if !(200..300).contains(&status_code) {
-        bail!(
-            "HTTP {method} {url} failed with status {status_code} ({})",
-            status_line.trim()
-        );
-    }
+    .map_err(|e| anyhow::anyhow!("HTTP {method} {url} failed: {e}"))?;
+    let body = resp
+        .body_mut()
+        .read_to_string()
+        .map_err(|e| anyhow::anyhow!("HTTP {method} {url} read body failed: {e}"))?;
     Ok(body)
 }
 
@@ -932,43 +722,18 @@ fn http_metadata_request(
     path: &str,
     extra_header: (&str, &str),
 ) -> Option<String> {
-    let timeout = Duration::from_secs(2);
-    let mut stream = connect_with_timeout(&format!("{host}:80"), timeout).ok()?;
-    let _ = stream.set_read_timeout(Some(timeout));
-    let _ = stream.set_write_timeout(Some(timeout));
-    let req = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {host}\r\n{}: {}\r\nConnection: close\r\n\r\n",
-        extra_header.0, extra_header.1
-    );
-    stream.write_all(req.as_bytes()).ok()?;
-    let mut reader = io::BufReader::new(stream);
-    let mut status_line = String::new();
-    reader.read_line(&mut status_line).ok()?;
-    let status: u16 = status_line.split_whitespace().nth(1)?.parse().ok()?;
-    if status != 200 {
-        return None;
-    }
-    let mut is_chunked = false;
-    loop {
-        let mut line = String::new();
-        let n = reader.read_line(&mut line).ok()?;
-        if n == 0 || line == "\r\n" || line == "\n" {
-            break;
-        }
-        if let Some((k, v)) = line.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("transfer-encoding")
-                && v.to_ascii_lowercase().contains("chunked")
-            {
-                is_chunked = true;
-            }
-        }
-    }
-    let mut body = String::new();
-    if is_chunked {
-        ChunkedReader::new(reader).read_to_string(&mut body).ok()?;
-    } else {
-        reader.read_to_string(&mut body).ok()?;
-    }
+    let agent: Agent = Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(2)))
+        .max_redirects(0)
+        .build()
+        .into();
+    let url = format!("http://{host}{path}");
+    let mut resp = match method {
+        "GET" => agent.get(&url).header(extra_header.0, extra_header.1).call().ok()?,
+        "PUT" => agent.put(&url).header(extra_header.0, extra_header.1).send_empty().ok()?,
+        _ => return None,
+    };
+    let body = resp.body_mut().read_to_string().ok()?;
     let trimmed = body.trim().replace(['\r', '\n'], "");
     if trimmed.is_empty() {
         None
@@ -1045,9 +810,9 @@ fn handle_parse_request(mut req: tiny_http::Request, stats: &ServerStats) {
                 );
                 return;
             };
-            if !replay_url.starts_with("http://") {
+            if !replay_url.starts_with("http://") && !replay_url.starts_with("https://") {
                 let _ = req.respond(
-                    Response::from_string("invalid replay_url (expected http://)")
+                    Response::from_string("invalid replay_url (expected http:// or https://)")
                         .with_status_code(StatusCode(400)),
                 );
                 return;
