@@ -273,6 +273,15 @@ struct BlobMetadata {
     ability_levels: HashMap<String, HashMap<String, i32>>,
 }
 
+impl BlobMetadata {
+    // Teamfight players are listed by player_slot (Radiant 0-4, Dire 5-9), which isn't
+    // the parser's slot order when the humans in a bot match are on Dire
+    fn teamfight_index(&self, slot: i32) -> Option<usize> {
+        let index = self.slot_to_player_slot.get(&slot)? % (128 - 5);
+        (0..10).contains(&index).then_some(index as usize)
+    }
+}
+
 struct AssistRecord {
     time: i32,
     slot: i32,
@@ -1605,9 +1614,11 @@ fn populate_teamfights(
             (interval_state.get(&tf.start), interval_state.get(&end))
         {
             for i in 0..10 {
-                if let (Some(si), Some(ei)) = (start_slots[i], end_slots[i]) {
-                    tf.players[i].xp_start = entries[si].xp;
-                    tf.players[i].xp_end = entries[ei].xp;
+                if let (Some(si), Some(ei), Some(pi)) =
+                    (start_slots[i], end_slots[i], meta.teamfight_index(i as i32))
+                {
+                    tf.players[pi].xp_start = entries[si].xp;
+                    tf.players[pi].xp_end = entries[ei].xp;
                 }
             }
         }
@@ -1650,31 +1661,29 @@ fn populate_teamfights(
                         None
                     }
                 });
+                let killer_index = killer_slot.and_then(|s| meta.teamfight_index(s));
+                let victim_index = victim_slot.and_then(|s| meta.teamfight_index(s));
                 for tf in teamfights.iter_mut() {
                     if tf.end.is_some_and(|end| e.time >= tf.start && e.time <= end) {
-                        if let Some(ks) = killer_slot {
-                            if (0..10).contains(&ks) {
-                                *tf.players[ks as usize].killed.entry(key.clone()).or_insert(0) += 1;
-                            }
+                        if let Some(ki) = killer_index {
+                            *tf.players[ki].killed.entry(key.clone()).or_insert(0) += 1;
                         }
-                        if let (Some(vs), Some(ie)) = (victim_slot, interval_entry) {
+                        if let (Some(vi), Some(ie)) = (victim_index, interval_entry) {
                             if let (Some(x), Some(y)) = (ie.x, ie.y) {
                                 let rx = round_f32(round_coord(x));
                                 let ry = round_f32(round_coord(y));
-                                add_pos_data(&mut tf.players[vs as usize].deaths_pos, rx, ry);
-                                tf.players[vs as usize].deaths += 1;
+                                add_pos_data(&mut tf.players[vi].deaths_pos, rx, ry);
+                                tf.players[vi].deaths += 1;
                             }
                         }
                     }
                 }
             }
             "DOTA_COMBATLOG_BUYBACK" => {
-                if let Some(v) = e.value {
-                    if (0..10).contains(&v) {
-                        for tf in teamfights.iter_mut() {
-                            if tf.end.is_some_and(|end| e.time >= tf.start && e.time <= end) {
-                                tf.players[v as usize].buybacks += 1;
-                            }
+                if let Some(i) = e.value.and_then(|v| meta.teamfight_index(v)) {
+                    for tf in teamfights.iter_mut() {
+                        if tf.end.is_some_and(|end| e.time >= tf.start && e.time <= end) {
+                            tf.players[i].buybacks += 1;
                         }
                     }
                 }
@@ -1687,13 +1696,10 @@ fn populate_teamfights(
                                 .as_deref()
                                 .and_then(|s| meta.hero_to_slot.get(s).copied())
                         });
-                        if let Some(s) = slot {
-                            if (0..10).contains(&s) {
-                                for tf in teamfights.iter_mut() {
-                                    if tf.end.is_some_and(|end| e.time >= tf.start && e.time <= end)
-                                    {
-                                        tf.players[s as usize].damage += val;
-                                    }
+                        if let Some(i) = slot.and_then(|s| meta.teamfight_index(s)) {
+                            for tf in teamfights.iter_mut() {
+                                if tf.end.is_some_and(|end| e.time >= tf.start && e.time <= end) {
+                                    tf.players[i].damage += val;
                                 }
                             }
                         }
@@ -1708,13 +1714,10 @@ fn populate_teamfights(
                                 .as_deref()
                                 .and_then(|s| meta.hero_to_slot.get(s).copied())
                         });
-                        if let Some(s) = slot {
-                            if (0..10).contains(&s) {
-                                for tf in teamfights.iter_mut() {
-                                    if tf.end.is_some_and(|end| e.time >= tf.start && e.time <= end)
-                                    {
-                                        tf.players[s as usize].healing += val;
-                                    }
+                        if let Some(i) = slot.and_then(|s| meta.teamfight_index(s)) {
+                            for tf in teamfights.iter_mut() {
+                                if tf.end.is_some_and(|end| e.time >= tf.start && e.time <= end) {
+                                    tf.players[i].healing += val;
                                 }
                             }
                         }
@@ -1723,12 +1726,11 @@ fn populate_teamfights(
             }
             "DOTA_COMBATLOG_GOLD" => {
                 if let (Some(target), Some(val)) = (e.targetname.as_deref(), e.value) {
-                    if let Some(&slot) = meta.hero_to_slot.get(target) {
-                        if (0..10).contains(&slot) {
-                            for tf in teamfights.iter_mut() {
-                                if tf.end.is_some_and(|end| e.time >= tf.start && e.time <= end) {
-                                    tf.players[slot as usize].gold_delta += val;
-                                }
+                    let slot = meta.hero_to_slot.get(target).copied();
+                    if let Some(i) = slot.and_then(|s| meta.teamfight_index(s)) {
+                        for tf in teamfights.iter_mut() {
+                            if tf.end.is_some_and(|end| e.time >= tf.start && e.time <= end) {
+                                tf.players[i].gold_delta += val;
                             }
                         }
                     }
@@ -1736,12 +1738,11 @@ fn populate_teamfights(
             }
             "DOTA_COMBATLOG_XP" => {
                 if let (Some(target), Some(val)) = (e.targetname.as_deref(), e.value) {
-                    if let Some(&slot) = meta.hero_to_slot.get(target) {
-                        if (0..10).contains(&slot) {
-                            for tf in teamfights.iter_mut() {
-                                if tf.end.is_some_and(|end| e.time >= tf.start && e.time <= end) {
-                                    tf.players[slot as usize].xp_delta += val;
-                                }
+                    let slot = meta.hero_to_slot.get(target).copied();
+                    if let Some(i) = slot.and_then(|s| meta.teamfight_index(s)) {
+                        for tf in teamfights.iter_mut() {
+                            if tf.end.is_some_and(|end| e.time >= tf.start && e.time <= end) {
+                                tf.players[i].xp_delta += val;
                             }
                         }
                     }
@@ -1749,20 +1750,12 @@ fn populate_teamfights(
             }
             "DOTA_COMBATLOG_ABILITY" => {
                 if let Some(att) = e.attackername.as_deref() {
-                    if let Some(&slot) = meta.hero_to_slot.get(att) {
-                        if let Some(&pslot) = meta.slot_to_player_slot.get(&slot) {
-                            let c_slot = pslot % (128 - 5);
-                            if (0..10).contains(&c_slot) {
-                                let ab_key = translate_map_key(e.inflictor.as_deref());
-                                for tf in teamfights.iter_mut() {
-                                    if tf.end.is_some_and(|end| e.time >= tf.start && e.time <= end)
-                                    {
-                                        *tf.players[c_slot as usize]
-                                            .ability_uses
-                                            .entry(ab_key.clone())
-                                            .or_insert(0) += 1;
-                                    }
-                                }
+                    let slot = meta.hero_to_slot.get(att).copied();
+                    if let Some(i) = slot.and_then(|s| meta.teamfight_index(s)) {
+                        let ab_key = translate_map_key(e.inflictor.as_deref());
+                        for tf in teamfights.iter_mut() {
+                            if tf.end.is_some_and(|end| e.time >= tf.start && e.time <= end) {
+                                *tf.players[i].ability_uses.entry(ab_key.clone()).or_insert(0) += 1;
                             }
                         }
                     }
@@ -1770,20 +1763,12 @@ fn populate_teamfights(
             }
             "DOTA_COMBATLOG_ITEM" => {
                 if let Some(att) = e.attackername.as_deref() {
-                    if let Some(&slot) = meta.hero_to_slot.get(att) {
-                        if let Some(&pslot) = meta.slot_to_player_slot.get(&slot) {
-                            let c_slot = pslot % (128 - 5);
-                            if (0..10).contains(&c_slot) {
-                                let item_key = translate_map_key(e.inflictor.as_deref());
-                                for tf in teamfights.iter_mut() {
-                                    if tf.end.is_some_and(|end| e.time >= tf.start && e.time <= end)
-                                    {
-                                        *tf.players[c_slot as usize]
-                                            .item_uses
-                                            .entry(item_key.clone())
-                                            .or_insert(0) += 1;
-                                    }
-                                }
+                    let slot = meta.hero_to_slot.get(att).copied();
+                    if let Some(i) = slot.and_then(|s| meta.teamfight_index(s)) {
+                        let item_key = translate_map_key(e.inflictor.as_deref());
+                        for tf in teamfights.iter_mut() {
+                            if tf.end.is_some_and(|end| e.time >= tf.start && e.time <= end) {
+                                *tf.players[i].item_uses.entry(item_key.clone()).or_insert(0) += 1;
                             }
                         }
                     }
