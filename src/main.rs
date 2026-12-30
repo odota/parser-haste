@@ -396,7 +396,7 @@ fn spawn_registry_heartbeat(port: u16, workers: usize) {
                     let register_url = format!(
                         "http://{registry_host}/register/parser/{host_port}?size={workers}&key={key}"
                     );
-                    eprintln!("POST {register_url}");
+                    eprintln!("POST http://{registry_host}/register/parser/{host_port}?size={workers}");
                     if let Err(e) = http_request_simple("POST", &register_url) {
                         eprintln!("registry registration failed: {e}");
                     }
